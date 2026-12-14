@@ -17,9 +17,12 @@ def _make_entity(props: dict, oem_model: str = "AP-WD1E", celsius: bool = True) 
     coordinator.data = {"DSN001": props}
     api = MagicMock()
     api.set_property_with_retry = AsyncMock()
+    # Commands go through the coordinator, which picks local or cloud
+    coordinator.async_set_property = api.set_property_with_retry
     coordinator.async_request_refresh = AsyncMock()
     device_info = {"dsn": "DSN001", "oem_model": oem_model, "friendly_name": "Test AC"}
-    entity = FglAirClimate(coordinator, api, "DSN001", device_info, celsius)
+    entity = FglAirClimate(coordinator, "DSN001", device_info, celsius)
+    entity._api = api
     return entity
 
 

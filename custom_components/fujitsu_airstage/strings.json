@@ -37,6 +37,86 @@
     "device_offline": {
       "title": "{name} is offline",
       "description": "The FGLair cloud reports that the WiFi adapter of **{name}** (`{dsn}`) is offline, so it can't be controlled.\n\nCheck that the unit has power and that its WiFi adapter can reach your router. You can confirm in the FGLair app. This message disappears automatically when the unit reconnects."
+    },
+    "cloud_unreachable_local": {
+      "title": "FGLair cloud connection lost — running locally",
+      "description": "Home Assistant cannot reach the FGLair (Ayla Networks) cloud, but all your air conditioners are being controlled directly over your network, so everything keeps working.\n\nLast error: {error}\n\nThis message disappears automatically once the cloud is reachable again."
+    },
+    "port_in_use": {
+      "title": "FGLair local control could not start",
+      "description": "Home Assistant could not listen on port {port} for FGLair local control ({error}), probably because another service already uses it. Your air conditioners keep working through the cloud.\n\nChoose a different port under Settings → Devices & Services → FGLair → Configure."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Local control",
+        "description": "FGLair units can be controlled directly over your network, so they keep working when the FGLair cloud or your internet connection is down, and changes show up instantly. Home Assistant listens on the port below; the units connect to it.",
+        "data": {
+          "local_enabled": "Use local control when possible",
+          "local_port": "Port Home Assistant listens on",
+          "local_ip": "Home Assistant IP address to give the units (leave empty to detect)"
+        },
+        "data_description": {
+          "local_port": "Any free port; change it if another service already uses it. The units follow the change automatically within about 10 seconds.",
+          "local_ip": "Only needed if Home Assistant has several network addresses. The units must be able to reach it, preferably on the same subnet."
+        }
+      }
+    },
+    "error": {
+      "invalid_ip": "Enter an IPv4 address, e.g. 192.168.1.10."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "room_temperature": {
+        "name": "Room temperature"
+      },
+      "outdoor_temperature": {
+        "name": "Outdoor temperature"
+      },
+      "error_code": {
+        "name": "Error code"
+      }
+    },
+    "binary_sensor": {
+      "error": {
+        "name": "Error"
+      },
+      "filter": {
+        "name": "Filter cleaning"
+      }
+    },
+    "switch": {
+      "economy_mode": {
+        "name": "Economy"
+      },
+      "powerful_mode": {
+        "name": "Powerful"
+      },
+      "outdoor_low_noise": {
+        "name": "Outdoor unit low noise"
+      },
+      "energy_saving_fan": {
+        "name": "Energy-saving fan"
+      },
+      "coil_dry": {
+        "name": "Coil dry"
+      }
+    },
+    "select": {
+      "vertical_direction": {
+        "name": "Vertical airflow",
+        "state": {
+          "swing": "Swing"
+        }
+      },
+      "horizontal_direction": {
+        "name": "Horizontal airflow",
+        "state": {
+          "swing": "Swing"
+        }
+      }
     }
   }
 }

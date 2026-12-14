@@ -9,6 +9,65 @@ CONF_APP = "app"
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
 
+# Options: local (LAN) control
+CONF_LOCAL_ENABLED = "local_enabled"
+CONF_LOCAL_PORT = "local_port"
+CONF_LOCAL_IP = "local_ip"
+DEFAULT_LOCAL_PORT = 47823
+
+# Config-entry data key holding what we need to start without the cloud:
+# device list, LAN keys and property data types
+DATA_CACHE = "cache"
+
+# LAN session timing (Ayla LAN mode, as used by deiger/AirCon)
+LAN_KEEPALIVE_INTERVAL = 10      # s between local_reg refreshes
+LAN_ALIVE_WINDOW = 25            # s since the last accepted local_reg to call a unit "local"
+LAN_REQUEST_TIMEOUT = 5          # s for each HTTP request to a unit
+
+# Properties read locally on every refresh (only those a unit has are answered)
+LAN_REFRESH_PROPERTIES = (
+    "operation_mode",
+    "adjust_temperature",
+    "display_temperature",
+    "fan_speed",
+    "af_vertical_swing",
+    "af_vertical_move_step1",
+    "min_heat",
+    "device_capabilities",
+    "outdoor_temperature",
+    "error_code",
+    "op_status",
+    "filter_sign_reset_display",
+    "monitor1",
+    "af_vertical_direction",
+    "af_horizontal_swing",
+    "af_horizontal_direction",
+    "af_horizontal_move_step1",
+    "economy_mode",
+    "powerful_mode",
+    "outdoor_low_noise",
+    "indoor_fan_control",
+    "coil_dry_mode",
+)
+# Read once per session: they describe the unit and don't change
+LAN_STATIC_PROPERTIES = (
+    "device_name",
+    "af_vertical_num_dir",
+    "af_horizontal_num_dir",
+)
+# Data types for local writes when the cloud has not told us (Ayla base_type)
+LAN_DEFAULT_BASE_TYPES = {
+    "af_vertical_swing": "boolean",
+    "af_horizontal_swing": "boolean",
+    "economy_mode": "boolean",
+    "powerful_mode": "boolean",
+    "outdoor_low_noise": "boolean",
+    "indoor_fan_control": "boolean",
+    "coil_dry_mode": "boolean",
+    "get_prop": "boolean",
+    "min_heat": "boolean",
+}
+
 # Ayla Networks region servers
 AYLA_USER_SERVERS = {
     "us": "user-field.aylanetworks.com",
@@ -108,7 +167,13 @@ FGL_CAP_FANS = {
     "quiet": 1 << 9,
 }
 FGL_CAP_VERTICAL_SWING = 1 << 10
+FGL_CAP_HORIZONTAL_SWING = 1 << 11
+FGL_CAP_ECONOMY = 1 << 12
 FGL_CAP_MIN_HEAT = 1 << 13
+FGL_CAP_ENERGY_SAVING_FAN = 1 << 14
+FGL_CAP_POWERFUL = 1 << 16
+FGL_CAP_OUTDOOR_LOW_NOISE = 1 << 17
+FGL_CAP_COIL_DRY = 1 << 18
 
 # FglOperationMode int → HA HVACMode string
 FGL_MODE_TO_HA = {

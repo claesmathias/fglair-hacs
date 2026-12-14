@@ -5,6 +5,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Local mode** for FGLair units (Ayla LAN protocol, as used by the mobile app on the same WiFi):
+  - state is pushed by the unit within a second, commands go over the LAN
+  - keeps working while the cloud or internet is down, also across HA restarts (LAN keys and device list are cached)
+  - options: enable/disable, local port (default 47823), HA IP override
+  - Repairs: *FGLair local control could not start* (port in use); a cloud outage with every unit local is a warning instead of an error
+  - `connection` attribute (`local` / `cloud`) on the climate entity
+- Sensors: **Room temperature**, **Outdoor temperature**, **Error code** (as shown on the unit's display)
+- Binary sensors: **Error**, **Filter cleaning**
+- **Horizontal swing** on the climate entity (units that support it, HA 2024.12+)
+- Selects: **Vertical airflow** / **Horizontal airflow** — swing or a fixed louvre position, as the app's direction sliders
+- Switches: **Economy**, **Powerful**, **Outdoor unit low noise**, **Energy-saving fan**, **Coil dry**, shown only when the unit supports them
+- Device page shows the room name from the FGLair app and the serial number
+
+---
+
 ## [1.6.0] — 2026-11-22
 
 ### Added

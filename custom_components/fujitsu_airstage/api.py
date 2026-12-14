@@ -46,6 +46,8 @@ class FglAirApi:
         self._app_key = app_key
         self._session = session
         self._access_token: str | None = None
+        # {dsn: {property_name: base_type}} — needed to write properties locally
+        self.property_types: dict[str, dict[str, str]] = {}
 
         cfg = APP_CONFIGS[app_key]
         region = cfg["region"]
@@ -134,6 +136,16 @@ class FglAirApi:
             headers=self._headers(),
         )
 
+    async def get_lan_config(self, dsn: str) -> dict[str, Any]:
+        """Return {"lanip_key": str, "lanip_key_id": int} for local (LAN) control."""
+        data = await self._request(
+            "GET",
+            f"https://{self._devices_server}/apiv1/dsns/{dsn}/lan.json",
+            headers=self._headers(),
+        )
+        lan = data["lanip"]
+        return {"lanip_key": lan["lanip_key"], "lanip_key_id": lan["lanip_key_id"]}
+
     # ------------------------------------------------------------------
     # Property access
     # ------------------------------------------------------------------
@@ -146,10 +158,13 @@ class FglAirApi:
             headers=self._headers(),
         )
         result: dict[str, Any] = {}
+        types = self.property_types.setdefault(dsn, {})
         for item in raw:
             prop = item["property"]
             name = prop["name"]
             result[name] = prop["value"]
+            if base_type := prop.get("base_type"):
+                types[name] = base_type
             if ts := prop.get("updated_at"):
                 result[f"__ts_{name}"] = ts
         return result
@@ -187,6 +202,9 @@ class FglAirApi:
 
     async def get_properties_with_retry(self, dsn: str) -> dict[str, Any]:
         return await self._with_reauth(self.get_device_properties, dsn)
+
+    async def get_lan_config_with_retry(self, dsn: str) -> dict[str, Any]:
+        return await self._with_reauth(self.get_lan_config, dsn)
 
     async def set_property_with_retry(self, dsn: str, name: str, value: Any) -> None:
         await self._with_reauth(self.set_device_property, dsn, name, value)

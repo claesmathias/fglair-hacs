@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -13,9 +12,7 @@ from homeassistant.components.climate import (
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.config_entries import ConfigEntry
 
 from .const import (
@@ -28,11 +25,10 @@ from .const import (
     FGL_MAX_TEMP,
     FGL_MIN_HEAT_TEMP,
     FGL_HEAT_BASIC_ADJUST,
-    FGL_DISPLAY_MIN,
-    FGL_DISPLAY_MAX,
     FGL_CAP_MODES,
     FGL_CAP_FANS,
     FGL_CAP_VERTICAL_SWING,
+    FGL_CAP_HORIZONTAL_SWING,
     FGL_MODE_TO_HA,
     HA_MODE_TO_FGL,
     FGL_FAN_TO_HA,
@@ -45,7 +41,9 @@ from .const import (
     CONF_APP,
 )
 from .coordinator import FglAirCoordinator
-from .models import device_type as _device_type
+from .entity import FglAirEntity
+from .models import device_type as _device_type  # noqa: F401  (re-exported for tests)
+from .models import display_to_celsius as _display_to_celsius
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,6 +69,9 @@ _BASE_FEATURES = (
 _FGLB_SWING_ON = 3
 _FGLB_SWING_OFF = 0
 
+# Horizontal swing needs HA 2024.12+; on older versions it's in the direction select
+_SWING_HORIZONTAL = getattr(ClimateEntityFeature, "SWING_HORIZONTAL_MODE", None)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -78,11 +79,10 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: FglAirCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-    api = hass.data[DOMAIN][entry.entry_id]["api"]
     celsius = APP_CONFIGS[entry.data[CONF_APP]]["celsius"]
 
     entities = [
-        FglAirClimate(coordinator, api, dsn, device_info, celsius)
+        FglAirClimate(coordinator, dsn, device_info, celsius)
         for dsn, device_info in coordinator.devices.items()
     ]
     async_add_entities(entities)
@@ -103,47 +103,24 @@ def _celsius_to_adjust(celsius: float) -> int:
     return round(celsius * FGL_TEMP_SCALE)
 
 
-def _display_to_celsius(raw: int | None) -> float | None:
-    """display_temperature: lookup-table encoded value from the FGLair app.
-
-    The TEMPERATURES table in the FGLair APK (temperatures.js) maps display
-    values 4000..9500 in steps of 25 to 0.5 °C steps from -10 °C to 45 °C:
-        celsius = trunc((display - 5000) / 50) * 0.5
-    (truncation toward zero, so negative temperatures round up, e.g. 4025 → -9.5).
-    Values outside the table are shown as unknown by the app.
-    """
-    if raw is None:
-        return None
-    raw = int(raw)
-    if not FGL_DISPLAY_MIN <= raw <= FGL_DISPLAY_MAX:
-        return None
-    return math.trunc((raw - 5000) / 50) * 0.5
-
-
 # ---------------------------------------------------------------------------
 # Entity
 # ---------------------------------------------------------------------------
 
-class FglAirClimate(CoordinatorEntity[FglAirCoordinator], ClimateEntity):
+class FglAirClimate(FglAirEntity, ClimateEntity):
     """Single AC unit exposed as a HA climate entity."""
 
-    _attr_has_entity_name = True
     _attr_name = None  # device name is used as entity name
 
     def __init__(
         self,
         coordinator: FglAirCoordinator,
-        api,
         dsn: str,
         device_info: dict,
         celsius: bool,
     ) -> None:
-        super().__init__(coordinator)
-        self._api = api
-        self._dsn = dsn
-        self._device_info = device_info
+        super().__init__(coordinator, dsn, device_info)
         self._celsius = celsius
-        self._dtype = _device_type(device_info.get("oem_model", ""))
 
         self._attr_unique_id = dsn
 
@@ -156,6 +133,7 @@ class FglAirClimate(CoordinatorEntity[FglAirCoordinator], ClimateEntity):
                 FGLB_TEMP_STEP if self._dtype == "fglb" else FGL_TEMP_STEP
             )
             self._attr_swing_modes = ["on", "off"]
+            self._attr_swing_horizontal_modes = ["on", "off"]
         else:
             # Generic AC device (Hisense non-FGL)
             self._attr_temperature_unit = (
@@ -174,37 +152,8 @@ class FglAirClimate(CoordinatorEntity[FglAirCoordinator], ClimateEntity):
         return self._dtype in ("fgl", "fglb")
 
     # ------------------------------------------------------------------
-    # Device registry
-    # ------------------------------------------------------------------
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        info = self._device_info
-        name = (
-            info.get("friendly_name")
-            or info.get("product_name")
-            or self._dsn
-        )
-        return DeviceInfo(
-            identifiers={(DOMAIN, self._dsn)},
-            name=name,
-            manufacturer="Hisense / Fujitsu",
-            model=info.get("oem_model"),
-            sw_version=info.get("sw_version"),
-        )
-
-    # ------------------------------------------------------------------
     # State helpers
     # ------------------------------------------------------------------
-
-    @property
-    def _props(self) -> dict:
-        if self.coordinator.data and self._dsn in self.coordinator.data:
-            return self.coordinator.data[self._dsn]
-        return {}
-
-    def _get(self, key: str):
-        return self._props.get(key)
 
     def _fgl_capabilities(self) -> int | None:
         """device_capabilities bitmask, or None if not (yet) known."""
@@ -339,6 +288,8 @@ class FglAirClimate(CoordinatorEntity[FglAirCoordinator], ClimateEntity):
         caps = self._fgl_capabilities()
         if caps is None or caps & FGL_CAP_VERTICAL_SWING:
             features |= ClimateEntityFeature.SWING_MODE
+        if _SWING_HORIZONTAL is not None and caps is not None and caps & FGL_CAP_HORIZONTAL_SWING:
+            features |= _SWING_HORIZONTAL
         return features
 
     @property
@@ -385,15 +336,26 @@ class FglAirClimate(CoordinatorEntity[FglAirCoordinator], ClimateEntity):
         return self._ac_swing_mode()
 
     @property
-    def available(self) -> bool:
-        # Unavailable when the cloud is unreachable (coordinator update failed)
-        # or when the unit's WiFi adapter is offline.
-        return super().available and self._props.get("__online", True)
+    def swing_horizontal_mode(self) -> str | None:
+        if not self._is_fgl:
+            return None
+        if self._dtype == "fglb":
+            raw = self._get("af_horizontal_move_step1")
+            on_value = _FGLB_SWING_ON
+        else:
+            raw = self._get("af_horizontal_swing")
+            on_value = 1
+        try:
+            return "on" if int(raw) == on_value else "off"
+        except (TypeError, ValueError):
+            return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Expose indoor sensor freshness and Minimum Heat state."""
+        """Expose the connection path, indoor sensor freshness and Minimum Heat state."""
         attrs: dict[str, Any] = {}
+        if source := self._get("__source"):
+            attrs["connection"] = source
         if self._is_fgl:
             if self._dtype == "fgl":
                 ts = self._get("__ts_display_temperature")
@@ -423,19 +385,19 @@ class FglAirClimate(CoordinatorEntity[FglAirCoordinator], ClimateEntity):
             if hvac_mode == HVACMode.HEAT and self._fgl_min_heat():
                 # Minimum Heat → Heat: the app leaves Minimum Heat by writing the
                 # basic heat setpoint (24 °C); operation_mode is already "heat".
-                await self._api.set_property_with_retry(
+                await self.coordinator.async_set_property(
                     self._dsn, "adjust_temperature", FGL_HEAT_BASIC_ADJUST
                 )
             else:
                 value = HA_MODE_TO_FGL[hvac_mode]
-                await self._api.set_property_with_retry(self._dsn, "operation_mode", value)
+                await self.coordinator.async_set_property(self._dsn, "operation_mode", value)
         else:
             if hvac_mode == HVACMode.OFF:
-                await self._api.set_property_with_retry(self._dsn, "t_power", 0)
+                await self.coordinator.async_set_property(self._dsn, "t_power", 0)
             else:
-                await self._api.set_property_with_retry(self._dsn, "t_power", 1)
+                await self.coordinator.async_set_property(self._dsn, "t_power", 1)
                 value = HA_MODE_TO_AC.get(hvac_mode, 4)
-                await self._api.set_property_with_retry(self._dsn, "t_work_mode", value)
+                await self.coordinator.async_set_property(self._dsn, "t_work_mode", value)
         await self.coordinator.async_request_refresh()
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
@@ -447,56 +409,71 @@ class FglAirClimate(CoordinatorEntity[FglAirCoordinator], ClimateEntity):
             # Snap to the unit's step (0.5 °C, or 1 °C for template B)
             step = self._attr_target_temperature_step
             temp = round(temp / step) * step
-            await self._api.set_property_with_retry(
+            await self.coordinator.async_set_property(
                 self._dsn, "adjust_temperature", _celsius_to_adjust(temp)
             )
         else:
             if not self._celsius:
                 # Convert Celsius → Fahrenheit for the API
                 temp = round(temp * 9 / 5 + 32)
-            await self._api.set_property_with_retry(self._dsn, "t_temp", int(temp))
+            await self.coordinator.async_set_property(self._dsn, "t_temp", int(temp))
         await self.coordinator.async_request_refresh()
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         self._assert_online()
         if self._is_fgl:
             value = HA_FAN_TO_FGL[fan_mode]
-            await self._api.set_property_with_retry(self._dsn, "fan_speed", value)
+            await self.coordinator.async_set_property(self._dsn, "fan_speed", value)
         else:
             value = HA_FAN_TO_AC.get(fan_mode, 0)
-            await self._api.set_property_with_retry(self._dsn, "t_fan_speed", value)
+            await self.coordinator.async_set_property(self._dsn, "t_fan_speed", value)
         await self.coordinator.async_request_refresh()
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         self._assert_online()
         on = swing_mode == "on"
         if self._dtype == "fglb":
-            await self._api.set_property_with_retry(
+            await self.coordinator.async_set_property(
                 self._dsn,
                 "af_vertical_move_step1",
                 _FGLB_SWING_ON if on else _FGLB_SWING_OFF,
             )
         elif self._dtype == "fgl":
-            await self._api.set_property_with_retry(
+            await self.coordinator.async_set_property(
                 self._dsn, "af_vertical_swing", 1 if on else 0
             )
         else:
-            await self._api.set_property_with_retry(self._dsn, "t_fan_power", 1 if on else 0)
+            await self.coordinator.async_set_property(self._dsn, "t_fan_power", 1 if on else 0)
+        await self.coordinator.async_request_refresh()
+
+    async def async_set_swing_horizontal_mode(self, swing_horizontal_mode: str) -> None:
+        self._assert_online()
+        if not self._is_fgl:
+            raise HomeAssistantError("Horizontal swing is not supported on this unit")
+        on = swing_horizontal_mode == "on"
+        if self._dtype == "fglb":
+            await self.coordinator.async_set_property(
+                self._dsn, "af_horizontal_move_step1", _FGLB_SWING_ON if on else _FGLB_SWING_OFF
+            )
+        else:
+            await self.coordinator.async_set_property(
+                self._dsn, "af_horizontal_swing", 1 if on else 0
+            )
         await self.coordinator.async_request_refresh()
 
     async def async_turn_on(self) -> None:
         self._assert_online()
         if self._is_fgl:
             # App sends 1 ("ON" wake command); device transitions to last-used mode on its own
-            await self._api.set_property_with_retry(self._dsn, "operation_mode", 1)
+            await self.coordinator.async_set_property(self._dsn, "operation_mode", 1)
         else:
-            await self._api.set_property_with_retry(self._dsn, "t_power", 1)
+            await self.coordinator.async_set_property(self._dsn, "t_power", 1)
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self) -> None:
         self._assert_online()
         if self._is_fgl:
-            await self._api.set_property_with_retry(self._dsn, "operation_mode", 0)
+            await self.coordinator.async_set_property(self._dsn, "operation_mode", 0)
         else:
-            await self._api.set_property_with_retry(self._dsn, "t_power", 0)
+            await self.coordinator.async_set_property(self._dsn, "t_power", 0)
         await self.coordinator.async_request_refresh()

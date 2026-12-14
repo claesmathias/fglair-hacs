@@ -72,7 +72,59 @@ Each AC unit is exposed as a **Climate** entity with the following controls:
 | Target temperature | 16–30 °C in heat, 18–30 °C otherwise; 0.5 °C steps (1 °C on B-series) | 16–30 °C (1 °C steps) |
 | Current temperature | ✅ (indoor sensor; not on B-series) | ✅ (indoor sensor) |
 | Minimum Heat (10 °C) | shown as heat at 10 °C, `minimum_heat` attribute | — |
-| Polling interval | 30 seconds | 30 seconds |
+| Polling interval | 30 seconds (push in local mode) | 30 seconds |
+
+Extra entities per unit (only when the unit reports the value):
+
+| Entity | Type | Notes |
+|---|---|---|
+| Room temperature | sensor | indoor sensor of the unit (A/F units) |
+| Outdoor temperature | sensor | outdoor unit sensor; much fresher in local mode |
+| Error code | sensor (diagnostic) | code as shown on the unit's display, e.g. `0A`, `none` when OK |
+| Error | binary sensor (problem) | on while the unit reports an error |
+| Filter cleaning | binary sensor (problem) | on when the filter-sign is lit |
+
+Controls per FGLair unit, created only when the unit supports them (the same `device_capabilities` check the app uses):
+
+| Entity | Type | Notes |
+|---|---|---|
+| Horizontal swing | climate `swing_horizontal_mode` | HA 2024.12+; otherwise use the Horizontal airflow select |
+| Vertical airflow | select | `swing` or a louvre position, 1 = top |
+| Horizontal airflow | select | `swing` or a louvre position, 1 = leftmost |
+| Economy | switch | not while Minimum Heat or coil dry is active |
+| Powerful | switch | only while the unit is running, not in Minimum Heat |
+| Outdoor unit low noise | switch | |
+| Energy-saving fan | switch | not while Minimum Heat is active |
+| Coil dry | switch | |
+
+Picking an airflow position stops the swing on that axis, as in the app.
+
+---
+
+## Local mode (FGLair units)
+
+FGLair (Fujitsu) units also speak the Ayla **LAN protocol**, the same one the mobile app uses when it is on the same WiFi. With local mode on (the default), the integration:
+
+- talks to each unit directly over your network, encrypted with the unit's LAN key;
+- receives state changes as pushes, within a second, instead of polling every 30 s;
+- sends commands locally;
+- **keeps working while the FGLair cloud or your internet is down**, also after a Home Assistant restart (the LAN keys and device list are cached in the config entry).
+
+The cloud is still used for login, to fetch the LAN keys and to discover the units' IP addresses; it is polled every 30 s as a fallback and for units without a local session. Hisense units stay cloud-only.
+
+**Requirements**
+- Home Assistant and the AC units are on the same network (the units must be able to reach Home Assistant).
+- The units connect back to Home Assistant on **TCP port 47823**. Allow it in your firewall; if Home Assistant runs in Docker, use host networking.
+
+**Options** (Settings → Devices & Services → FGLair → Configure)
+
+| Option | Default | Use |
+|---|---|---|
+| Use local control when possible | on | turn off to go back to cloud-only |
+| Local port | 47823 | change it if another service uses the port. If the port is taken, Repairs shows *FGLair local control could not start* and the integration runs cloud-only |
+| Home Assistant IP address | auto | the address the units should connect to, if auto-detection picks the wrong interface |
+
+The climate entity's `connection` attribute shows `local` or `cloud`.
 
 ---
 
@@ -89,7 +141,12 @@ Make sure you restarted Home Assistant after copying the files or installing via
 Open an issue with your device's `oem_model` value (visible in the device info page in HA).
 
 ### Cannot connect / timeout
-The integration uses the Ayla Networks cloud API. If the cloud can't be reached for about 90 seconds (internet outage, Ayla maintenance), the AC entities become unavailable and **Settings → System → Repairs** shows *FGLair cloud connection lost* with the last error. It clears automatically when the connection returns.
+If the cloud can't be reached for about 90 seconds (internet outage, Ayla maintenance), **Settings → System → Repairs** shows a message. With local mode active for every unit it is a warning (*FGLair cloud connection lost — running locally*) and everything keeps working. Otherwise it is *FGLair cloud connection lost* and units without a local session become unavailable. Both clear automatically when the connection returns.
+
+### Local mode does not connect
+- Check that the units can reach Home Assistant on TCP 47823 (firewall, Docker host networking, VLANs).
+- If Home Assistant has several network interfaces, set **Home Assistant IP address** in the options.
+- Debug logging (below) shows the registration and key-exchange steps.
 
 ### A unit shows as unavailable
 If the AC's WiFi adapter drops off, Repairs shows *<unit> is offline*. Check the unit's power and WiFi in the FGLair app; the message clears when it reconnects.
