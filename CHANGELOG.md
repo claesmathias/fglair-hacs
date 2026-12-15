@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.7.4] — 2026-12-15
+
+### Fixed
+- Local mode: units that start a new local session for every command (seen on AP-WD1E) ignored all commands from Home Assistant. The command sequence number was reset to 0 on every session, and the unit drops numbers it has already seen. It now keeps counting, as the FGLair app does
+- Local mode: a unit only counts as local once it has answered one of our reads in the session; a read collected but not answered within 3 s also falls back to the cloud. 1.7.3 only checked that commands were collected, which a unit ignoring them still does
+- Local mode: every write is followed by a read-back, so a write the unit silently drops is detected
+- Cloud fallback only re-sends changes from the last 30 s, so it no longer overrides a change made in the FGLair app in the meantime
+- A unit that leaves commands uncollected now falls back after 3 s instead of 10 s
+
+---
+
 ## [1.7.3] — 2026-12-15
 
 ### Fixed
