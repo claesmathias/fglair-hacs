@@ -5,58 +5,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [1.7.4] — 2026-12-15
+## [1.8.0b1] — 2026-12-15 (pre-release)
 
-### Fixed
-- Local mode: units that start a new local session for every command (seen on AP-WD1E) ignored all commands from Home Assistant. The command sequence number was reset to 0 on every session, and the unit drops numbers it has already seen. It now keeps counting, as the FGLair app does
-- Local mode: a unit only counts as local once it has answered one of our reads in the session; a read collected but not answered within 3 s also falls back to the cloud. 1.7.3 only checked that commands were collected, which a unit ignoring them still does
-- Local mode: every write is followed by a read-back, so a write the unit silently drops is detected
-- Cloud fallback only re-sends changes from the last 30 s, so it no longer overrides a change made in the FGLair app in the meantime
-- A unit that leaves commands uncollected now falls back after 3 s instead of 10 s
-
----
-
-## [1.7.3] — 2026-12-15
-
-### Fixed
-- Local mode: a unit that kept accepting local registrations but stopped collecting commands (seen on AP-WD1E) stayed "local" forever. Commands never arrived, readings froze and the cloud was never used. Now, when queued commands aren't collected within 10 s:
-  - the unit falls back to the cloud for status and commands
-  - pending changes are sent through the cloud, so they aren't lost
-  - a fresh local session is started every 10 s until the unit responds again
-- Local mode: while a unit isn't collecting, notifies go out once a second instead of ~6 times a second; repeated writes to the same property replace each other instead of piling up in the queue
-
----
-
-## [1.7.2] — 2026-12-15
-
-### Fixed
-- Local mode: the `temperature_last_updated` / `last_reported` attributes changed on every periodic re-read (~30 s), so the recorder stored a new state for the climate entity and sensors each time. They now only change when the unit reports a different value, as with the cloud
-
----
-
-## [1.7.1] — 2026-12-15
-
-### Fixed
-- Local mode: no more `Error handling request from <unit IP>` errors in the log when a unit changes state. Some units (seen on AP-WF2E) send leftover bytes after a valid update; the update was always applied, the leftovers are now logged at debug level
-- Climate entity uses the `native_*` temperature properties on HA 2026.12+, removing the deprecation warnings (the old names stop working in HA 2027.11). Older HA versions keep using the old names
-
----
-
-## [1.7.0] — 2026-12-15
+1.7.0–1.7.4 were withdrawn: their local mode could stop a unit from responding (see *Fixed*). This release replaces them.
 
 ### Added
-- **Local mode** for FGLair units (Ayla LAN protocol, as used by the mobile app on the same WiFi):
-  - state is pushed by the unit within a second, commands go over the LAN
+- **Cloud or local control, per unit.** A new **Connection** setting on each FGLair unit's device page (and in Configure) switches it between the FGLair cloud and local control over your network. Switching takes effect at once. Units start in cloud mode, which works exactly as in 1.6.0
+- **Local mode** (Ayla LAN protocol, as used by the mobile app on the same WiFi), built on the [aioayla-lan](https://github.com/Dr-Blank/aioayla-lan) library, which was developed against FGLair units:
+  - state is pushed by the unit within a second; commands go over the LAN and are read back to confirm them
+  - while a unit's local session is down or stalled, the cloud stands in for status and commands, and a local change the unit doesn't confirm within 15 s is sent through the cloud
   - keeps working while the cloud or internet is down, also across HA restarts (LAN keys and device list are cached)
-  - options: enable/disable, local port (default 47823), HA IP override
+  - the Connection setting's `connected_via` attribute and the climate entity's `connection` attribute show which path is in use right now
+  - options: units controlled locally, local port (default 47823), HA IP override
   - Repairs: *FGLair local control could not start* (port in use); a cloud outage with every unit local is a warning instead of an error
-  - `connection` attribute (`local` / `cloud`) on the climate entity
 - Sensors: **Room temperature**, **Outdoor temperature**, **Error code** (as shown on the unit's display)
 - Binary sensors: **Error**, **Filter cleaning**
 - **Horizontal swing** on the climate entity (units that support it, HA 2024.12+)
 - Selects: **Vertical airflow** / **Horizontal airflow** — swing or a fixed louvre position, as the app's direction sliders
 - Switches: **Economy**, **Powerful**, **Outdoor unit low noise**, **Energy-saving fan**, **Coil dry**, shown only when the unit supports them
 - Device page shows the room name from the FGLair app and the serial number
+
+### Fixed (compared with the withdrawn 1.7.x)
+- A unit in local mode is never sent the cloud refresh (`get_prop`) any more. It made the unit ignore local commands for about 2 minutes, so a unit that once fell back to the cloud never came back to local control
+- No more rapid re-registering: 1.7.x restarted the local session of a quiet unit every ~3 s and notified up to 6 times a second, which can hang the unit's WiFi adapter until it is power-cycled. A stalled unit is now given 30 s, then backed off up to 2 minutes, then left alone for 10 minutes
+- After a unit's WiFi adapter restarts, it is left alone for 10 minutes before local control resumes (the cloud covers it meanwhile); registering at once can leave the adapter stuck
+- Pending commands are drained with *206 Partial Content* replies instead of a notify per command
+- A malformed reply from the unit (sent for properties it doesn't have) is skipped instead of rejected, which made the unit start a new session
+- Local mode no longer logs `Error handling request from <unit IP>` when a unit sends leftover bytes after an update (seen on AP-WF2E)
+- The `temperature_last_updated` / `last_reported` attributes only change when the unit reports a different value, so the recorder doesn't store a new state on every re-read
+- Climate entity uses the `native_*` temperature properties on HA 2026.12+, removing the deprecation warnings (the old names stop working in HA 2027.11)
 
 ---
 
