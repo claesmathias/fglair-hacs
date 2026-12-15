@@ -38,5 +38,57 @@
       "title": "{name} is offline",
       "description": "The FGLair cloud reports that the WiFi adapter of **{name}** (`{dsn}`) is offline, so it can't be controlled.\n\nCheck that the unit has power and that its WiFi adapter can reach your router. You can confirm in the FGLair app. This message disappears automatically when the unit reconnects."
     }
+  },
+  "entity": {
+    "sensor": {
+      "room_temperature": {
+        "name": "Room temperature"
+      },
+      "outdoor_temperature": {
+        "name": "Outdoor temperature"
+      },
+      "error_code": {
+        "name": "Error code"
+      }
+    },
+    "binary_sensor": {
+      "error": {
+        "name": "Error"
+      },
+      "filter": {
+        "name": "Filter cleaning"
+      }
+    },
+    "switch": {
+      "economy_mode": {
+        "name": "Economy"
+      },
+      "powerful_mode": {
+        "name": "Powerful"
+      },
+      "outdoor_low_noise": {
+        "name": "Outdoor unit low noise"
+      },
+      "energy_saving_fan": {
+        "name": "Energy-saving fan"
+      },
+      "coil_dry": {
+        "name": "Coil dry"
+      }
+    },
+    "select": {
+      "vertical_direction": {
+        "name": "Vertical airflow",
+        "state": {
+          "swing": "Swing"
+        }
+      },
+      "horizontal_direction": {
+        "name": "Horizontal airflow",
+        "state": {
+          "swing": "Swing"
+        }
+      }
+    }
   }
 }

@@ -74,6 +74,31 @@ Each AC unit is exposed as a **Climate** entity with the following controls:
 | Minimum Heat (10 °C) | shown as heat at 10 °C, `minimum_heat` attribute | — |
 | Polling interval | 30 seconds | 30 seconds |
 
+Extra entities per unit (only when the unit reports the value):
+
+| Entity | Type | Notes |
+|---|---|---|
+| Room temperature | sensor | indoor sensor of the unit (A/F units) |
+| Outdoor temperature | sensor | outdoor unit sensor; only if the cloud reports a real value (many units report a placeholder) |
+| Error code | sensor (diagnostic) | code as shown on the unit's display, e.g. `0A`, `none` when OK |
+| Error | binary sensor (problem) | on while the unit reports an error |
+| Filter cleaning | binary sensor (problem) | on when the filter-sign is lit |
+
+Controls per FGLair unit, created only when the unit supports them (the same `device_capabilities` check the app uses):
+
+| Entity | Type | Notes |
+|---|---|---|
+| Horizontal swing | climate `swing_horizontal_mode` | HA 2024.12+; otherwise use the Horizontal airflow select |
+| Vertical airflow | select | `swing` or a louvre position, 1 = top |
+| Horizontal airflow | select | `swing` or a louvre position, 1 = leftmost |
+| Economy | switch | not while Minimum Heat or coil dry is active |
+| Powerful | switch | only while the unit is running, not in Minimum Heat |
+| Outdoor unit low noise | switch | |
+| Energy-saving fan | switch | not while Minimum Heat is active |
+| Coil dry | switch | |
+
+Picking an airflow position stops the swing on that axis, as in the app.
+
 ---
 
 ## Troubleshooting

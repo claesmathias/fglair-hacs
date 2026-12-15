@@ -55,9 +55,25 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     # Repairs (Settings → System → Repairs)
     # ------------------------------------------------------------------
 
-    def _device_name(self, dsn: str) -> str:
+    def unit_fact(self, dsn: str, name: str) -> Any:
+        """A property that describes the unit (capabilities, airflow positions)."""
+        return ((self.data or {}).get(dsn) or {}).get(name)
+
+    def unit_name(self, dsn: str) -> str:
+        """Name as the FGLair app shows it (the unit's device_name), with fallbacks."""
         dev = self.devices.get(dsn, {})
-        return dev.get("friendly_name") or dev.get("product_name") or dsn
+        return (
+            ((self.data or {}).get(dsn) or {}).get("device_name")
+            or dev.get("friendly_name")
+            or dev.get("product_name")
+            or dsn
+        )
+
+    _device_name = unit_name
+
+    async def async_set_property(self, dsn: str, name: str, value: Any) -> None:
+        """Write a property through the cloud."""
+        await self.api.set_property_with_retry(dsn, name, value)
 
     def _set_device_offline_issue(self, dsn: str, offline: bool) -> None:
         issue_id = device_issue_id(dsn)

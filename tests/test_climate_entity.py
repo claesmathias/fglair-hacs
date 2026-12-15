@@ -17,9 +17,12 @@ def _make_entity(props: dict, oem_model: str = "AP-WD1E", celsius: bool = True) 
     coordinator.data = {"DSN001": props}
     api = MagicMock()
     api.set_property_with_retry = AsyncMock()
+    # Commands go through the coordinator, which picks local or cloud
+    coordinator.async_set_property = api.set_property_with_retry
     coordinator.async_request_refresh = AsyncMock()
     device_info = {"dsn": "DSN001", "oem_model": oem_model, "friendly_name": "Test AC"}
-    entity = FglAirClimate(coordinator, api, "DSN001", device_info, celsius)
+    entity = FglAirClimate(coordinator, "DSN001", device_info, celsius)
+    entity._api = api
     return entity
 
 
@@ -73,6 +76,13 @@ class TestFglTargetTemperature:
     def test_none_when_missing(self):
         e = _make_entity({"__online": True})
         assert e.target_temperature is None
+
+
+def test_native_temperature_names():
+    # HA 2026.12+ reads native_*; older versions read the old names
+    e = _make_entity({"display_temperature": 7100, "adjust_temperature": 225, "__online": True})
+    assert e.native_current_temperature == e.current_temperature == 21.0
+    assert e.native_target_temperature == e.target_temperature == 22.5
 
 
 class TestAvailability:
