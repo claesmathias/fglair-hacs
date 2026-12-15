@@ -10,20 +10,25 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import FglAirApi
 from .const import (
     APP_LABELS,
     CONF_APP,
-    CONF_LOCAL_ENABLED,
     CONF_LOCAL_IP,
     CONF_LOCAL_PORT,
     CONF_PASSWORD,
+    CONF_UNIT_MODES,
     CONF_USERNAME,
     DEFAULT_LOCAL_PORT,
     DOMAIN,
+    MODE_CLOUD,
+    MODE_LOCAL,
 )
+
+CONF_LOCAL_UNITS = "local_units"  # form field only; stored as CONF_UNIT_MODES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -124,12 +129,29 @@ class FglAirConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class FglAirOptionsFlow(OptionsFlow):
-    """Local (LAN) control settings."""
+    """Cloud or local control per unit, and the local server settings."""
+
+    def _local_capable_units(self) -> dict[str, str]:
+        """{dsn: name} of the units that can be controlled locally."""
+        data = self.hass.data.get(DOMAIN, {}).get(self.handler)
+        coordinator = data.get("coordinator") if isinstance(data, dict) else None
+        if coordinator is None:
+            return {}
+        return {
+            dsn: coordinator.unit_name(dsn)
+            for dsn in coordinator.devices
+            if coordinator.supports_local(dsn)
+        }
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        entry = self.hass.config_entries.async_get_entry(self.handler)
+        options = dict(entry.options) if entry else {}
+        modes: dict[str, str] = dict(options.get(CONF_UNIT_MODES) or {})
+        units = self._local_capable_units()
+
         if user_input is not None:
             local_ip = (user_input.get(CONF_LOCAL_IP) or "").strip()
             if local_ip:
@@ -140,27 +162,35 @@ class FglAirOptionsFlow(OptionsFlow):
                 except ValueError:
                     errors[CONF_LOCAL_IP] = "invalid_ip"
             if not errors:
+                chosen = set(user_input.get(CONF_LOCAL_UNITS, []))
+                for dsn in units:
+                    modes[dsn] = MODE_LOCAL if dsn in chosen else MODE_CLOUD
                 return self.async_create_entry(
                     data={
-                        CONF_LOCAL_ENABLED: user_input[CONF_LOCAL_ENABLED],
+                        CONF_UNIT_MODES: modes,
                         CONF_LOCAL_PORT: user_input[CONF_LOCAL_PORT],
                         CONF_LOCAL_IP: local_ip,
                     }
                 )
 
-        entry = self.hass.config_entries.async_get_entry(self.handler)
-        options = entry.options if entry else {}
-        schema = vol.Schema(
-            {
-                vol.Required(
-                    CONF_LOCAL_ENABLED, default=options.get(CONF_LOCAL_ENABLED, True)
-                ): bool,
-                vol.Required(
-                    CONF_LOCAL_PORT, default=options.get(CONF_LOCAL_PORT, DEFAULT_LOCAL_PORT)
-                ): vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535)),
+        fields: dict = {}
+        if units:
+            fields[
                 vol.Optional(
-                    CONF_LOCAL_IP, description={"suggested_value": options.get(CONF_LOCAL_IP, "")}
-                ): str,
-            }
+                    CONF_LOCAL_UNITS,
+                    default=[dsn for dsn in units if modes.get(dsn) == MODE_LOCAL],
+                )
+            ] = cv.multi_select(units)
+        fields[
+            vol.Required(
+                CONF_LOCAL_PORT, default=options.get(CONF_LOCAL_PORT, DEFAULT_LOCAL_PORT)
+            )
+        ] = vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535))
+        fields[
+            vol.Optional(
+                CONF_LOCAL_IP, description={"suggested_value": options.get(CONF_LOCAL_IP, "")}
+            )
+        ] = str
+        return self.async_show_form(
+            step_id="init", data_schema=vol.Schema(fields), errors=errors
         )
-        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

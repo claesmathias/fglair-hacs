@@ -1,12 +1,19 @@
 {
   "domain": "fujitsu_airstage",
   "name": "FGLair",
-  "codeowners": ["@claesmathias"],
+  "codeowners": [
+    "@claesmathias"
+  ],
   "config_flow": true,
   "documentation": "https://github.com/claesmathias/fglair-hacs",
   "issue_tracker": "https://github.com/claesmathias/fglair-hacs/issues",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
-  "requirements": [],
-  "version": "1.7.4"
+  "requirements": [
+    "aioayla-lan==0.2.5"
+  ],
+  "version": "1.7.4",
+  "loggers": [
+    "aioayla_lan"
+  ]
 }

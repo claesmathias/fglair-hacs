@@ -101,30 +101,33 @@ Picking an airflow position stops the swing on that axis, as in the app.
 
 ---
 
-## Local mode (FGLair units)
+## Cloud or local control (FGLair units)
 
-FGLair (Fujitsu) units also speak the Ayla **LAN protocol**, the same one the mobile app uses when it is on the same WiFi. With local mode on (the default), the integration:
+Each FGLair (Fujitsu) unit can be controlled through the FGLair cloud or **locally**, over your own network with the Ayla **LAN protocol** (the same one the mobile app uses when it is on the same WiFi). Pick per unit with the **Connection** setting on its device page (Settings → Devices & Services → FGLair → the unit). Switching takes effect at once. Units start in cloud mode. Hisense units are cloud-only.
 
-- talks to each unit directly over your network, encrypted with the unit's LAN key;
-- receives state changes as pushes, within a second, instead of polling every 30 s;
-- sends commands locally;
-- **keeps working while the FGLair cloud or your internet is down**, also after a Home Assistant restart (the LAN keys and device list are cached in the config entry).
+| | Cloud | Local |
+|---|---|---|
+| State updates | every 30 s | pushed within a second |
+| Commands | through the FGLair cloud | straight to the unit, read back to confirm |
+| Internet or cloud down | unavailable | keeps working, also after a Home Assistant restart |
+| Outdoor temperature | often not reported | yes |
 
-The cloud is still used for login, to fetch the LAN keys and to discover the units' IP addresses; it is polled every 30 s as a fallback and for units without a local session. Hisense units stay cloud-only.
+In local mode the cloud is still used for login, the LAN key and the unit's IP address. While a unit's local connection is down, the cloud **stands in** for its status and commands, and a change the unit doesn't confirm locally within 15 s is sent through the cloud. The Connection setting's `connected_via` attribute (and the climate entity's `connection` attribute) shows which path is in use right now.
+
+Local mode uses [aioayla-lan](https://github.com/Dr-Blank/aioayla-lan), developed against FGLair units. It is gentle with the unit's WiFi adapter: a unit that stops responding is retried with growing pauses, and after the adapter restarts it is left alone for 10 minutes before local control resumes.
 
 **Requirements**
 - Home Assistant and the AC units are on the same network (the units must be able to reach Home Assistant).
 - The units connect back to Home Assistant on **TCP port 47823**. Allow it in your firewall; if Home Assistant runs in Docker, use host networking.
+- **Don't use another cloud integration that refreshes the unit** (such as Home Assistant's built-in Fujitsu FGLair integration) for units in local mode: each refresh makes the unit ignore local commands for about 2 minutes. Opening the FGLair app is fine. Only one local controller works at a time, so also stop the AirCon add-on for these units.
 
 **Options** (Settings → Devices & Services → FGLair → Configure)
 
 | Option | Default | Use |
 |---|---|---|
-| Use local control when possible | on | turn off to go back to cloud-only |
-| Local port | 47823 | change it if another service uses the port. If the port is taken, Repairs shows *FGLair local control could not start* and the integration runs cloud-only |
+| Units controlled locally | none | the same choice as each unit's Connection setting |
+| Local port | 47823 | change it if another service uses the port. If the port is taken, Repairs shows *FGLair local control could not start* and the units stay on the cloud |
 | Home Assistant IP address | auto | the address the units should connect to, if auto-detection picks the wrong interface |
-
-The climate entity's `connection` attribute shows `local` or `cloud`.
 
 ---
 
@@ -144,9 +147,12 @@ Open an issue with your device's `oem_model` value (visible in the device info p
 If the cloud can't be reached for about 90 seconds (internet outage, Ayla maintenance), **Settings → System → Repairs** shows a message. With local mode active for every unit it is a warning (*FGLair cloud connection lost — running locally*) and everything keeps working. Otherwise it is *FGLair cloud connection lost* and units without a local session become unavailable. Both clear automatically when the connection returns.
 
 ### Local mode does not connect
+The unit keeps working through the cloud meanwhile (`connected_via: cloud`).
 - Check that the units can reach Home Assistant on TCP 47823 (firewall, Docker host networking, VLANs).
 - If Home Assistant has several network interfaces, set **Home Assistant IP address** in the options.
-- Debug logging (below) shows the registration and key-exchange steps.
+- Make sure no other integration refreshes the unit through the cloud, and no other local controller (AirCon add-on) is running.
+- A unit whose WiFi adapter got stuck (it accepts a connection but ignores commands) needs a power cycle: switch the AC off at the breaker, wait a minute, switch it on and give it 10 minutes.
+- Debug logging for `aioayla_lan` (below) shows the registration and session steps.
 
 ### A unit shows as unavailable
 If the AC's WiFi adapter drops off, Repairs shows *<unit> is offline*. Check the unit's power and WiFi in the FGLair app; the message clears when it reconnects.
@@ -161,13 +167,14 @@ Enable debug logging by adding this to your `configuration.yaml`:
 logger:
   logs:
     custom_components.fujitsu_airstage: debug
+    aioayla_lan: debug  # local mode sessions
 ```
 
 ---
 
 ## Credits
 
-Protocol and authentication details derived from the excellent [deiger/AirCon](https://github.com/deiger/AirCon) project. Temperature encoding formulas verified against the FGLair 3.4.2 APK.
+Protocol and authentication details derived from the excellent [deiger/AirCon](https://github.com/deiger/AirCon) project. Local mode runs on [aioayla-lan](https://github.com/Dr-Blank/aioayla-lan) by Dr-Blank, whose findings on FGLair adapters ([fujitsu-lan-ha](https://github.com/Dr-Blank/fujitsu-lan-ha)) shaped how this integration treats them. Temperature encoding formulas verified against the FGLair 3.4.2 APK.
 
 ---
 

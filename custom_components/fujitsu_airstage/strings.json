@@ -51,14 +51,15 @@
     "step": {
       "init": {
         "title": "Local control",
-        "description": "FGLair units can be controlled directly over your network, so they keep working when the FGLair cloud or your internet connection is down, and changes show up instantly. Home Assistant listens on the port below; the units connect to it.",
+        "description": "Each unit can be controlled through the FGLair cloud or directly over your network (local). Local control keeps working without internet and shows changes instantly; while a unit's local connection is down, the cloud stands in. You can also switch a unit with its Connection setting on the device page. Home Assistant listens on the port below; units in local mode connect to it.",
         "data": {
-          "local_enabled": "Use local control when possible",
+          "local_units": "Units controlled locally",
           "local_port": "Port Home Assistant listens on",
           "local_ip": "Home Assistant IP address to give the units (leave empty to detect)"
         },
         "data_description": {
-          "local_port": "Any free port; change it if another service already uses it. The units follow the change automatically within about 10 seconds.",
+          "local_units": "Only FGLair units with a Wi-Fi module on your network are listed.",
+          "local_port": "Any free port; change it if another service already uses it.",
           "local_ip": "Only needed if Home Assistant has several network addresses. The units must be able to reach it, preferably on the same subnet."
         }
       }
@@ -115,6 +116,22 @@
         "name": "Horizontal airflow",
         "state": {
           "swing": "Swing"
+        }
+      },
+      "connection": {
+        "name": "Connection",
+        "state": {
+          "cloud": "Cloud",
+          "local": "Local"
+        },
+        "state_attributes": {
+          "connected_via": {
+            "name": "Connected via",
+            "state": {
+              "cloud": "Cloud",
+              "local": "Local"
+            }
+          }
         }
       }
     }

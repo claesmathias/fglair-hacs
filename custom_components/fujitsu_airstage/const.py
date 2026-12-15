@@ -10,7 +10,10 @@ CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
 
 # Options: local (LAN) control
-CONF_LOCAL_ENABLED = "local_enabled"
+CONF_UNIT_MODES = "unit_modes"    # {dsn: MODE_CLOUD | MODE_LOCAL}
+MODE_CLOUD = "cloud"
+MODE_LOCAL = "local"
+UNIT_MODES = (MODE_CLOUD, MODE_LOCAL)
 CONF_LOCAL_PORT = "local_port"
 CONF_LOCAL_IP = "local_ip"
 DEFAULT_LOCAL_PORT = 47823
@@ -19,14 +22,21 @@ DEFAULT_LOCAL_PORT = 47823
 # device list, LAN keys and property data types
 DATA_CACHE = "cache"
 
-# LAN session timing (Ayla LAN mode, as used by deiger/AirCon)
-LAN_KEEPALIVE_INTERVAL = 10      # s between local_reg refreshes
-LAN_ALIVE_WINDOW = 25            # s since the last accepted local_reg to call a unit "local"
-LAN_REQUEST_TIMEOUT = 5          # s for each HTTP request to a unit
-LAN_STALL_TIMEOUT = 3            # s a unit may leave commands uncollected or unanswered
-LAN_RESEND_MAX_AGE = 30          # s: older local writes aren't re-sent through the cloud
+# Local (LAN) mode. The session itself (heartbeat, re-keying, back-off) is
+# handled by aioayla-lan; these are the integration's own timings.
+LAN_COMMAND_TIMEOUT = 15     # s a unit may leave commands uncollected before the cloud takes over
+LAN_POLL_INTERVAL = 60       # s between local reads of values units rarely push
+LAN_RESTART_SETTLE = 600     # s to leave a restarted adapter alone before registering again
+LAN_KEY_RECHECK = 600        # s without a local session before the LAN key is fetched again
+# Read locally every LAN_POLL_INTERVAL: units push these rarely or never
+LAN_POLLED_PROPERTIES = (
+    "display_temperature",
+    "outdoor_temperature",
+    "op_status",
+    "error_code",
+)
 
-# Properties read locally on every refresh (only those a unit has are answered)
+# Read locally when a session starts (only those a unit has are answered)
 LAN_REFRESH_PROPERTIES = (
     "operation_mode",
     "adjust_temperature",

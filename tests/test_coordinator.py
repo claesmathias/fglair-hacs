@@ -284,13 +284,15 @@ class TestAuthFailure:
 # Local (LAN) mode
 # ---------------------------------------------------------------------------
 
-class _FakeLanDevice:
-    def __init__(self, props):
+class _FakeLanUnit:
+    def __init__(self, props, ip="192.0.2.10", key="k", key_id=1):
         self.properties = dict(props)
         self.received_at = {"display_temperature": "2026-12-14T21:00:00+00:00"}
-        self.gets, self.sets = [], []
-        self.key_mismatch = False
-        self.lanip_key, self.lanip_key_id = "k", 1
+        self.unconfirmed = {}
+        self.gets, self.sets, self.polls = [], [], 0
+        self.ip, self.lanip_key, self.lanip_key_id = ip, key, key_id
+        self.down_for = 0.0
+        self.alive = True
 
     def queue_get(self, names):
         self.gets.append(list(names))
@@ -298,40 +300,76 @@ class _FakeLanDevice:
     def queue_set(self, name, value):
         self.sets.append((name, value))
         self.properties[name] = value
+        self.unconfirmed[name] = (value, 123.0)
 
-    def update_endpoint(self, ip, key, key_id):
-        self.ip = ip
+    def poll(self):
+        self.polls += 1
 
 
 class _FakeLan:
+    port = 47823
+
     def __init__(self, alive: dict):
-        self.alive = alive
-        self.devices = {dsn: _FakeLanDevice({"operation_mode": 6, "display_temperature": 7200})
-                        for dsn in alive}
+        self.devices = {}
+        for dsn, up in alive.items():
+            unit = _FakeLanUnit({"operation_mode": 6, "display_temperature": 7200})
+            unit.alive = up
+            self.devices[dsn] = unit
         self.on_update = None
+        self.started = True
+        self.added, self.removed = [], []
+        self.start_error = None
 
     def is_alive(self, dsn):
-        return self.alive.get(dsn, False)
+        unit = self.devices.get(dsn)
+        return bool(unit and unit.alive)
+
+    async def async_start(self):
+        if self.start_error:
+            raise self.start_error
+        self.started = True
+
+    async def async_add_unit(self, dsn, ip, key, key_id, base_types=None):
+        self.added.append((dsn, ip, key, key_id))
+        unit = _FakeLanUnit({}, ip, key, key_id)
+        unit.alive = False
+        self.devices[dsn] = unit
+        return unit
+
+    async def async_remove_unit(self, dsn):
+        self.removed.append(dsn)
+        self.devices.pop(dsn, None)
+
+
+def _lan_device(dsn: str, ip="192.0.2.10") -> dict:
+    return {"device": {"dsn": dsn, "connection_status": "Online", "oem_model": "AP-WD1E",
+                       "lan_ip": ip}}
 
 
 def _local_coordinator(alive: dict, devices=None):
-    devices = devices or [_online_device(dsn) for dsn in alive]
+    """Units in local mode; alive says whether each one's local session is up."""
+    devices = devices or [_lan_device(dsn) for dsn in alive]
     coord, api = _make_coordinator(devices)
     coord.lan = _FakeLan(alive)
     coord.lan.on_update = coord._handle_local_update
+    coord.modes = {dsn: "local" for dsn in alive}
+    api.set_property_with_retry = AsyncMock()
     return coord, api
 
 
 class TestLocalMode:
     @pytest.mark.asyncio
-    async def test_local_unit_is_read_locally_not_from_cloud(self):
+    async def test_local_unit_is_read_locally_without_any_refresh(self):
         coord, api = _local_coordinator({"DSN001": True})
         result = await coord._async_update_data()
         assert result["DSN001"]["__source"] == "local"
         assert result["DSN001"]["operation_mode"] == 6
         assert result["DSN001"]["__ts_display_temperature"].startswith("2026-12-14")
         dev = coord.lan.devices["DSN001"]
-        assert dev.gets and ("get_prop", 1) in dev.sets  # refresh + room temperature trigger
+        assert dev.polls == 1
+        # No get_prop, neither locally nor through the cloud
+        assert dev.sets == []
+        api.set_device_property.assert_not_called()
         # One cloud read as a baseline (types, names, properties the LAN has not sent yet) ...
         api.get_properties_with_retry.assert_awaited_once()
         # ... and never again while the local session is up
@@ -359,44 +397,73 @@ class TestLocalMode:
         assert coord.unit_name("DSN001") == "Living Room"
 
     @pytest.mark.asyncio
-    async def test_falls_back_to_cloud_without_session(self):
+    async def test_session_down_cloud_stands_in_without_refresh(self):
         coord, api = _local_coordinator({"DSN001": False})
+        coord.lan.devices["DSN001"].properties["outdoor_temperature"] = 5600
         result = await coord._async_update_data()
         assert result["DSN001"]["__source"] == "cloud"
+        assert result["DSN001"]["operation_mode"] == 3            # cloud value
+        assert result["DSN001"]["outdoor_temperature"] == 5600    # kept from the last session
         api.get_properties_with_retry.assert_awaited_once()
+        # A cloud refresh would make the unit ignore local commands for minutes
+        api.set_device_property.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cloud_mode_unit_keeps_the_refresh(self):
+        coord, api = _local_coordinator({"DSN001": True})
+        coord.modes["DSN001"] = "cloud"
+        result = await coord._async_update_data()
+        assert result["DSN001"]["__source"] == "cloud"
+        api.set_device_property.assert_awaited_once_with("DSN001", "get_prop", 1)
 
     @pytest.mark.asyncio
     async def test_command_goes_local_when_session_up(self):
         coord, api = _local_coordinator({"DSN001": True})
         coord.data = await coord._async_update_data()
         coord.async_set_updated_data = MagicMock()
-        await coord.async_set_property("DSN001", "operation_mode", 3)
+        with patch("asyncio.get_running_loop") as loop:
+            await coord.async_set_property("DSN001", "operation_mode", 3)
         assert ("operation_mode", 3) in coord.lan.devices["DSN001"].sets
         api.set_property_with_retry.assert_not_called()
         # Optimistic state pushed to entities right away
         pushed = coord.async_set_updated_data.call_args.args[0]
         assert pushed["DSN001"]["operation_mode"] == 3
+        # Confirmation checked after LAN_COMMAND_TIMEOUT
+        delay, check, *args = loop.return_value.call_later.call_args.args
+        assert delay == 15 and args == ["DSN001", "operation_mode", 3, 123.0]
 
     @pytest.mark.asyncio
     async def test_command_goes_to_cloud_without_session(self):
         coord, api = _local_coordinator({"DSN001": False})
-        api.set_property_with_retry = AsyncMock()
         await coord.async_set_property("DSN001", "operation_mode", 3)
         api.set_property_with_retry.assert_awaited_once_with("DSN001", "operation_mode", 3)
 
     @pytest.mark.asyncio
-    async def test_uncollected_local_writes_are_resent_through_cloud(self):
-        coord, api = _local_coordinator({"DSN001": False})
-        api.set_property_with_retry = AsyncMock()
+    async def test_unconfirmed_local_write_is_sent_through_cloud(self):
+        coord, api = _local_coordinator({"DSN001": True})
         coord.async_request_refresh = AsyncMock()
         tasks = []
         coord.hass.async_create_task = tasks.append
-        coord._resend_via_cloud("DSN001", [("operation_mode", 6), ("fan_speed", 1)])
+        dev = coord.lan.devices["DSN001"]
+        dev.unconfirmed["operation_mode"] = (6, 100.0)
+        coord._confirm_local_write("DSN001", "operation_mode", 6, 100.0)
         await tasks[0]
-        assert api.set_property_with_retry.await_args_list == [
-            (("DSN001", "operation_mode", 6),), (("DSN001", "fan_speed", 1),),
-        ]
+        api.set_property_with_retry.assert_awaited_once_with("DSN001", "operation_mode", 6)
+        assert "operation_mode" not in dev.unconfirmed
         coord.async_request_refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_confirmed_or_replaced_write_is_not_resent(self):
+        coord, api = _local_coordinator({"DSN001": True})
+        tasks = []
+        coord.hass.async_create_task = tasks.append
+        dev = coord.lan.devices["DSN001"]
+        coord._confirm_local_write("DSN001", "operation_mode", 6, 100.0)  # confirmed
+        dev.unconfirmed["operation_mode"] = (3, 200.0)
+        coord._confirm_local_write("DSN001", "operation_mode", 6, 100.0)  # replaced
+        await coord.lan.async_remove_unit("DSN001")
+        coord._confirm_local_write("DSN001", "operation_mode", 3, 200.0)  # switched to cloud
+        assert tasks == []
 
     @pytest.mark.asyncio
     async def test_cloud_down_but_all_local_keeps_working(self):
@@ -431,11 +498,96 @@ class TestLocalMode:
         assert coord.async_set_updated_data.call_args.args[0]["DSN001"]["fan_speed"] == 2
 
     @pytest.mark.asyncio
-    async def test_rejected_lan_key_is_refetched(self):
+    async def test_new_lan_key_restarts_a_long_dead_session(self):
         coord, api = _local_coordinator({"DSN001": False})
-        coord.lan.devices["DSN001"].key_mismatch = True
+        coord.lan.devices["DSN001"].down_for = 3600
         api.get_lan_config_with_retry = AsyncMock(return_value={"lanip_key": "new", "lanip_key_id": 2})
-        calls = []
-        coord.lan.devices["DSN001"].update_endpoint = lambda ip, key, kid: calls.append((key, kid))
         await coord._async_update_data()
-        assert calls == [("new", 2)]
+        assert coord.lan.added == [("DSN001", "192.0.2.10", "new", 2)]
+        assert coord.cache["lan"]["DSN001"] == {"lanip_key": "new", "lanip_key_id": 2}
+        # Not fetched again on every poll
+        await coord._async_update_data()
+        api.get_lan_config_with_retry.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unchanged_key_leaves_session_alone(self):
+        coord, api = _local_coordinator({"DSN001": False})
+        coord.lan.devices["DSN001"].down_for = 3600
+        api.get_lan_config_with_retry = AsyncMock(return_value={"lanip_key": "k", "lanip_key_id": 1})
+        await coord._async_update_data()
+        assert coord.lan.added == []
+
+    @pytest.mark.asyncio
+    async def test_ip_change_restarts_session(self):
+        coord, api = _local_coordinator({"DSN001": True})
+        coord.cache["lan"] = {"DSN001": {"lanip_key": "k", "lanip_key_id": 1}}
+        api.get_devices_with_retry.return_value = [_lan_device("DSN001", "192.0.2.99")]
+        await coord._async_update_data()
+        assert coord.lan.added == [("DSN001", "192.0.2.99", "k", 1)]
+
+
+class TestSwitchingMode:
+    def _coordinator(self, mode="cloud"):
+        coord, api = _local_coordinator({})
+        coord.devices = {"DSN001": _lan_device("DSN001")["device"]}
+        coord.modes = {"DSN001": mode}
+        coord.async_request_refresh = AsyncMock()
+        coord._save_modes = MagicMock()
+        coord.async_update_listeners = MagicMock()
+        api.get_lan_config_with_retry = AsyncMock(return_value={"lanip_key": "k", "lanip_key_id": 1})
+        return coord, api
+
+    @pytest.mark.asyncio
+    async def test_switch_to_local_fetches_key_and_starts_session(self):
+        coord, api = self._coordinator()
+        await coord.async_set_unit_mode("DSN001", "local")
+        assert coord.lan.added == [("DSN001", "192.0.2.10", "k", 1)]
+        assert coord.unit_mode("DSN001") == "local"
+        coord._save_modes.assert_called_once()
+        coord.async_update_listeners.assert_called_once()  # shown at once, not after a debounce
+        coord.async_request_refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_switch_to_local_uses_cached_key(self):
+        coord, api = self._coordinator()
+        coord.cache["lan"] = {"DSN001": {"lanip_key": "cached", "lanip_key_id": 7}}
+        await coord.async_set_unit_mode("DSN001", "local")
+        api.get_lan_config_with_retry.assert_not_called()
+        assert coord.lan.added == [("DSN001", "192.0.2.10", "cached", 7)]
+
+    @pytest.mark.asyncio
+    async def test_switch_to_cloud_stops_session(self):
+        coord, api = self._coordinator("local")
+        coord.lan.devices["DSN001"] = _FakeLanUnit({})
+        await coord.async_set_unit_mode("DSN001", "cloud")
+        assert coord.lan.removed == ["DSN001"]
+        assert coord.unit_mode("DSN001") == "cloud"
+
+    @pytest.mark.asyncio
+    async def test_port_in_use_keeps_cloud_and_raises_repair(self):
+        from homeassistant.exceptions import HomeAssistantError
+
+        coord, api = self._coordinator()
+        coord.lan.started = False
+        coord.lan.start_error = OSError("address in use")
+        with pytest.raises(HomeAssistantError):
+            await coord.async_set_unit_mode("DSN001", "local")
+        assert coord.unit_mode("DSN001") == "cloud"
+        assert ir.async_create_issue.call_args.kwargs["translation_key"] == "port_in_use"
+        coord._save_modes.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unit_without_lan_module_cannot_go_local(self):
+        from homeassistant.exceptions import HomeAssistantError
+
+        coord, api = self._coordinator()
+        coord.devices["DSN001"]["lan_ip"] = None
+        assert not coord.supports_local("DSN001")
+        with pytest.raises(HomeAssistantError):
+            await coord.async_set_unit_mode("DSN001", "local")
+
+    @pytest.mark.asyncio
+    async def test_unknown_or_missing_mode_means_cloud(self):
+        coord, api = self._coordinator("bogus")
+        assert coord.unit_mode("DSN001") == "cloud"
+        assert coord.unit_mode("OTHER") == "cloud"

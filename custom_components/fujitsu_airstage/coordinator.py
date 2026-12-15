@@ -1,28 +1,39 @@
 """DataUpdateCoordinator for the FGLair integration.
 
-Each unit is read through one of two paths:
-- local: an Ayla LAN session is up (see lan.py) — values are pushed by the unit
-  and merged in immediately; commands go straight to the unit.
-- cloud: the Ayla REST API, polled every DEFAULT_SCAN_INTERVAL seconds.
+Each unit has a connection mode, chosen by the user:
+- cloud: the Ayla REST API, polled every DEFAULT_SCAN_INTERVAL seconds. FGL
+  units are asked to re-measure (``get_prop``) after each poll, as the app does.
+- local: an Ayla LAN session (see lan.py). Values are pushed by the unit and
+  merged in immediately; commands go straight to the unit. While the session is
+  down or stalled the cloud stands in, but without the ``get_prop`` refresh: a
+  cloud refresh makes the unit ignore local commands for about 2 minutes, which
+  would keep it from ever coming back.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from datetime import timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import FglAirApi, is_auth_error
 from .const import (
     CLOUD_FAILURE_THRESHOLD,
+    CONF_UNIT_MODES,
     DATA_CACHE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
-    LAN_REFRESH_PROPERTIES,
+    LAN_COMMAND_TIMEOUT,
+    LAN_KEY_RECHECK,
+    MODE_CLOUD,
+    MODE_LOCAL,
+    UNIT_MODES,
 )
 from .lan import LanManager
 from .models import device_type
@@ -47,6 +58,19 @@ def device_issue_id(dsn: str) -> str:
     return f"device_offline_{dsn}"
 
 
+def port_issue_id(entry_id: str) -> str:
+    return f"port_in_use_{entry_id}"
+
+
+def supports_local(device: dict) -> bool:
+    """FGLair units with a LAN module the cloud knows an address for."""
+    return (
+        device_type(device.get("oem_model")) in ("fgl", "fglb")
+        and bool(device.get("lan_ip"))
+        and device.get("lan_enabled", True) is not False
+    )
+
+
 class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     """Keep one property dict per unit, from the LAN when possible, else the cloud."""
 
@@ -58,6 +82,7 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         entry_id: str = "",
         lan: LanManager | None = None,
         cache: dict | None = None,
+        modes: dict[str, str] | None = None,
     ) -> None:
         super().__init__(
             hass,
@@ -71,7 +96,8 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.lan = lan
         if lan is not None:
             lan.on_update = self._handle_local_update
-            lan.on_resend = self._resend_via_cloud
+        # Connection mode per unit (MODE_CLOUD when not set)
+        self.modes: dict[str, str] = dict(modes or {})
         # Keyed by DSN for fast lookup; refreshed on every poll
         self.devices: dict[str, dict] = {
             d["device"]["dsn"]: d["device"] for d in devices
@@ -83,6 +109,8 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # Cloud snapshot per locally-connected unit: fills in what the LAN
         # session has not (yet) sent, and gives us the property types.
         self._cloud_baseline: dict[str, dict[str, Any]] = {}
+        # When each unit's LAN key was last re-fetched (monotonic)
+        self._key_checked: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Repairs (Settings → System → Repairs)
@@ -167,8 +195,20 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     # Local (LAN) path
     # ------------------------------------------------------------------
 
+    def unit_mode(self, dsn: str) -> str:
+        mode = self.modes.get(dsn, MODE_CLOUD)
+        return mode if mode in UNIT_MODES else MODE_CLOUD
+
+    def supports_local(self, dsn: str) -> bool:
+        return self.lan is not None and supports_local(self.devices.get(dsn, {}))
+
     def is_local(self, dsn: str) -> bool:
-        return self.lan is not None and self.lan.is_alive(dsn)
+        """Whether the unit is served over its local session right now."""
+        return (
+            self.lan is not None
+            and self.unit_mode(dsn) == MODE_LOCAL
+            and self.lan.is_alive(dsn)
+        )
 
     def _local_props(self, dsn: str) -> dict[str, Any] | None:
         if not self.is_local(dsn):
@@ -192,43 +232,144 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return
         props = self._local_props(dsn)
         if props is None:
-            # Lost the local session: fall back to the cloud on the next refresh
+            # Lost the local session: the cloud stands in from the next refresh
             self.hass.async_create_task(self.async_request_refresh())
             return
         self.async_set_updated_data({**self.data, dsn: props})
 
-    @callback
-    def _resend_via_cloud(self, dsn: str, writes: list[tuple[str, Any]]) -> None:
-        """Send writes a unit never collected locally through the cloud instead."""
+    def _confirm_local_write(self, dsn: str, name: str, value: Any, queued: float) -> None:
+        """Send a local write through the cloud if the unit never confirmed it."""
+        device = self.lan.devices.get(dsn) if self.lan is not None else None
+        if device is None or device.unconfirmed.get(name) != (value, queued):
+            return  # confirmed, replaced by a newer write, or local mode was switched off
+        del device.unconfirmed[name]
+        _LOGGER.warning(
+            "%s did not confirm %s=%s locally within %s s; sending it through the cloud",
+            self.unit_name(dsn), name, value, LAN_COMMAND_TIMEOUT,
+        )
 
         async def _send() -> None:
-            for name, value in writes:
-                try:
-                    await self.api.set_property_with_retry(dsn, name, value)
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.warning(
-                        "Could not send %s=%s to %s through the cloud: %s", name, value, dsn, exc
-                    )
+            try:
+                await self.api.set_property_with_retry(dsn, name, value)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not send %s=%s to %s through the cloud: %s",
+                    name, value, self.unit_name(dsn), exc,
+                )
             await self.async_request_refresh()
 
         self.hass.async_create_task(_send())
 
-    def _local_refresh(self, dsn: str) -> None:
-        device = self.lan.devices[dsn]
-        known = set(self.cache.get("types", {}).get(dsn, {})) | set(device.properties)
-        names = [n for n in LAN_REFRESH_PROPERTIES if not known or n in known]
-        device.queue_get(names)
-        # Ask the unit to re-measure the room temperature (pushed back when done)
-        if device_type(self.devices.get(dsn, {}).get("oem_model")) == "fgl":
-            device.queue_set("get_prop", 1)
-
     async def async_set_property(self, dsn: str, name: str, value: Any) -> None:
         """Write a property: locally if a session is up, otherwise through the cloud."""
         if self.is_local(dsn):
-            self.lan.devices[dsn].queue_set(name, value)
+            device = self.lan.devices[dsn]
+            device.queue_set(name, value)
+            _, queued = device.unconfirmed[name]
+            asyncio.get_running_loop().call_later(
+                LAN_COMMAND_TIMEOUT, self._confirm_local_write, dsn, name, value, queued
+            )
             self._handle_local_update(dsn)
             return
         await self.api.set_property_with_retry(dsn, name, value)
+
+    # ------------------------------------------------------------------
+    # Switching between cloud and local
+    # ------------------------------------------------------------------
+
+    async def _lan_keys(self, dsn: str, refresh: bool = False) -> dict | None:
+        """The unit's LAN key: cached, or fetched from the cloud."""
+        keys = self.cache.get("lan", {}).get(dsn)
+        if keys is None or refresh:
+            try:
+                keys = await self.api.get_lan_config_with_retry(dsn)
+            except Exception as exc:  # noqa: BLE001
+                if is_auth_error(exc):
+                    raise ConfigEntryAuthFailed(
+                        f"FGLair rejected the credentials: {exc}"
+                    ) from exc
+                _LOGGER.debug("Could not fetch the LAN key for %s: %s", dsn, exc)
+                return keys
+            self.cache = {**self.cache, "lan": {**self.cache.get("lan", {}), dsn: {
+                "lanip_key": keys["lanip_key"], "lanip_key_id": keys["lanip_key_id"],
+            }}}
+            self._save_cache()
+        return keys
+
+    async def _ensure_server(self) -> bool:
+        """Start the LAN server; False (and a Repairs issue) if the port is taken."""
+        if self.lan.started:
+            return True
+        try:
+            await self.lan.async_start()
+        except OSError as exc:
+            _LOGGER.warning(
+                "Local control unavailable: cannot listen on port %s: %s", self.lan.port, exc
+            )
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                port_issue_id(self.entry_id),
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="port_in_use",
+                translation_placeholders={"port": str(self.lan.port), "error": str(exc)},
+            )
+            return False
+        ir.async_delete_issue(self.hass, DOMAIN, port_issue_id(self.entry_id))
+        return True
+
+    async def async_start_local(self, dsn: str, refresh_key: bool = False) -> bool:
+        """Start (or restart) the local session of a unit in local mode."""
+        if not self.supports_local(dsn):
+            return False
+        keys = await self._lan_keys(dsn, refresh_key)
+        if not keys:
+            return False
+        if not await self._ensure_server():
+            return False
+        await self.lan.async_add_unit(
+            dsn,
+            self.devices[dsn]["lan_ip"],
+            keys["lanip_key"],
+            keys["lanip_key_id"],
+            {**self.cache.get("types", {}).get(dsn, {}), **self.api.property_types.get(dsn, {})},
+        )
+        return True
+
+    async def async_set_unit_mode(self, dsn: str, mode: str) -> None:
+        """Switch a unit between cloud and local, and remember the choice."""
+        if mode not in UNIT_MODES:
+            raise HomeAssistantError(f"Unknown connection mode: {mode}")
+        if mode == MODE_LOCAL and not self.supports_local(dsn):
+            raise HomeAssistantError(f"{self.unit_name(dsn)} cannot be controlled locally")
+        if mode == self.unit_mode(dsn):
+            return
+        if mode == MODE_LOCAL:
+            if not await self.async_start_local(dsn):
+                raise HomeAssistantError(
+                    f"Could not start local control of {self.unit_name(dsn)}; "
+                    "check the log for details"
+                )
+        elif self.lan is not None:
+            await self.lan.async_remove_unit(dsn)
+        self.modes[dsn] = mode
+        _LOGGER.info("%s now uses %s control", self.unit_name(dsn), mode)
+        self._save_modes()
+        # Show the new mode now; the refresh below may be debounced
+        self.async_update_listeners()
+        await self.async_request_refresh()
+
+    def _save_modes(self) -> None:
+        entry = self.hass.config_entries.async_get_entry(self.entry_id) if self.entry_id else None
+        if entry is None:
+            return
+        options = {**entry.options, CONF_UNIT_MODES: dict(self.modes)}
+        # Applied already: tell the update listener not to reload the entry
+        data = self.hass.data.get(DOMAIN, {}).get(self.entry_id)
+        if isinstance(data, dict):
+            data["options"] = options
+        self.hass.config_entries.async_update_entry(entry, options=options)
 
     # ------------------------------------------------------------------
     # Offline cache (stored in the config entry)
@@ -272,17 +413,27 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             )
 
     async def _refresh_lan_endpoints(self) -> None:
-        """Apply IP changes from the cloud and re-fetch keys a unit rejected."""
-        for dsn, device in self.lan.devices.items():
+        """Follow IP changes from the cloud; re-fetch the key of a unit long without a session.
+
+        A unit re-paired in the FGLair app gets a new LAN key and then refuses
+        the old one, which looks like a session that never comes up.
+        """
+        for dsn, device in list(self.lan.devices.items()):
             ip = self.devices.get(dsn, {}).get("lan_ip")
-            key = key_id = None
-            if device.key_mismatch:
-                try:
-                    cfg = await self.api.get_lan_config_with_retry(dsn)
-                    key, key_id = cfg["lanip_key"], cfg["lanip_key_id"]
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.debug("Could not refresh LAN key for %s: %s", dsn, exc)
-            device.update_endpoint(ip, key, key_id)
+            if ip and ip != device.ip:
+                _LOGGER.info("%s moved to %s; restarting its local session", dsn, ip)
+                await self.async_start_local(dsn)
+            elif (
+                device.down_for > LAN_KEY_RECHECK
+                and time.monotonic() - self._key_checked.get(dsn, 0.0) > LAN_KEY_RECHECK
+            ):
+                self._key_checked[dsn] = time.monotonic()
+                keys = await self._lan_keys(dsn, refresh=True)
+                if keys and (keys["lanip_key"], keys["lanip_key_id"]) != (
+                    device.lanip_key, device.lanip_key_id,
+                ):
+                    _LOGGER.info("%s has a new LAN key; restarting its local session", dsn)
+                    await self.async_start_local(dsn)
 
     # ------------------------------------------------------------------
     # Polling
@@ -329,7 +480,7 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if self.is_local(dsn):
                 result[dsn] = self._local_props(dsn)
                 local_served.add(dsn)
-                self._local_refresh(dsn)
+                self.lan.devices[dsn].poll()
                 if cloud_reached:
                     self._set_device_offline_issue(dsn, False)
                 continue
@@ -350,6 +501,15 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 props["__online"] = True
                 props["__source"] = "cloud"
                 result[dsn] = props
+                if self.lan is not None and dsn in self.lan.devices and self.unit_mode(dsn) == MODE_LOCAL:
+                    # Standing in for a local session that is down: keep the
+                    # values its last session sent (the cloud lacks some, like
+                    # the outdoor temperature) but don't refresh through the
+                    # cloud, or the unit ignores local commands for minutes.
+                    local = self.lan.devices[dsn]
+                    for name, value in local.properties.items():
+                        props.setdefault(name, value)
+                    continue
 
                 # FGL devices: trigger a fresh sensor read from the AC unit by
                 # writing get_prop=1. The AC responds by pushing a new

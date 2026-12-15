@@ -71,6 +71,9 @@ class DataUpdateCoordinator:
     def __init__(self, hass, logger, *, name, update_interval):
         self.data = None
 
+    def async_update_listeners(self):
+        pass
+
     def __class_getitem__(cls, item):
         return cls
 
@@ -168,7 +171,7 @@ _make_module(
     SelectEntity=type("SelectEntity", (), {}),
     SelectEntityDescription=_EntityDescription,
 )
-sys.modules["homeassistant.const"].EntityCategory = Enum("EntityCategory", {"DIAGNOSTIC": "diagnostic"})
+sys.modules["homeassistant.const"].EntityCategory = Enum("EntityCategory", {"CONFIG": "config", "DIAGNOSTIC": "diagnostic"})
 
 # --- homeassistant (top-level) ---
 _make_module("homeassistant")
