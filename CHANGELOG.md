@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.7.3] — 2026-12-15
+
+### Fixed
+- Local mode: a unit that kept accepting local registrations but stopped collecting commands (seen on AP-WD1E) stayed "local" forever. Commands never arrived, readings froze and the cloud was never used. Now, when queued commands aren't collected within 10 s:
+  - the unit falls back to the cloud for status and commands
+  - pending changes are sent through the cloud, so they aren't lost
+  - a fresh local session is started every 10 s until the unit responds again
+- Local mode: while a unit isn't collecting, notifies go out once a second instead of ~6 times a second; repeated writes to the same property replace each other instead of piling up in the queue
+
+---
+
 ## [1.7.2] — 2026-12-15
 
 ### Fixed
