@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.8.0b2] — 2026-12-15 (pre-release)
+
+### Fixed
+- Local mode: picking a fixed airflow position while the louvre was swinging left the select showing *Swing*. The unit stops the swing itself without reporting it; the integration now also reads back what a change affects (swing and position for each other; fan speed, target temperature and louvres after a mode or Powerful change)
+
+---
+
 ## [1.8.0b1] — 2026-12-15 (pre-release)
 
 1.7.0–1.7.4 were withdrawn: their local mode could stop a unit from responding (see *Fixed*). This release replaces them.
