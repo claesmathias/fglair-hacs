@@ -41,6 +41,7 @@ from .const import (
     LAN_DEFAULT_BASE_TYPES,
     LAN_KEEPALIVE_INTERVAL,
     LAN_REQUEST_TIMEOUT,
+    LAN_STALL_TIMEOUT,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,7 +63,9 @@ class _ServerLogger(logging.LoggerAdapter):
 
 _BLOCK = 16
 _LAN_URI = "/local_lan"
-_FAST_POLL = 0.15   # s between notifies while commands are queued
+_FAST_POLL = 0.15   # s between notifies while the unit is collecting commands
+_RENOTIFY = 1.0     # s between notifies while it is not
+_LAN_ONLY_WRITES = {"get_prop"}  # refresh triggers, not worth sending through the cloud
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +170,9 @@ class LanDevice:
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._our_ip: str | None = None
+        self._pending_since: float | None = None  # commands waiting, uncollected since
+        self._fetched = False  # unit collected a command since our last notify
+        self._stall_reported = False
 
     # -- state -------------------------------------------------------------
 
@@ -196,6 +202,39 @@ class LanDevice:
         self._registered = False
         self._wake.set()
 
+    def _stalled(self, now: float) -> bool:
+        return self._pending_since is not None and now - self._pending_since > LAN_STALL_TIMEOUT
+
+    def _take_pending_writes(self) -> list[tuple[str, Any]]:
+        """Empty the queue; return the property writes that were still in it."""
+        writes = [
+            (p["property"]["name"], p["property"]["value"])
+            for item in self._queue for p in item.get("properties", ())
+            if p["property"]["name"] not in _LAN_ONLY_WRITES
+        ]
+        self._queue.clear()
+        self._pending_since = None
+        return writes
+
+    def _handle_stall(self) -> None:
+        """The unit accepts notifies but doesn't collect commands: start over.
+
+        Seen on AP-WD1E: local_reg kept returning 202 while the unit never
+        fetched commands.json again. A fresh POST makes it redo the key exchange;
+        meanwhile the session is down, so the coordinator uses the cloud.
+        """
+        writes = self._take_pending_writes()
+        log = _LOGGER.debug if self._stall_reported else _LOGGER.warning
+        log(
+            "%s stopped collecting local commands; restarting the local session%s",
+            self.dsn, " and sending the pending changes through the cloud" if writes else "",
+        )
+        self._stall_reported = True
+        self._reset_session()
+        self._check_alive_change()
+        if writes:
+            self._manager.resend(self.dsn, writes)
+
     def _check_alive_change(self) -> None:
         alive = self.alive
         if alive != self._was_alive:
@@ -211,6 +250,10 @@ class LanDevice:
             for item in self._queue for c in item.get("cmds", ())
         }
 
+    def _mark_pending(self) -> None:
+        if self._pending_since is None:
+            self._pending_since = time.monotonic()
+
     def queue_get(self, names: Iterable[str]) -> None:
         pending = self._queued_reads()
         for name in names:
@@ -224,10 +267,17 @@ class LanDevice:
                 "data": "",
                 "cmd_id": self._next_cmd_id(),
             }}]})
+        if self._queue:
+            self._mark_pending()
         self._wake.set()
 
     def queue_set(self, name: str, value: Any) -> None:
         base_type = self.base_types.get(name) or LAN_DEFAULT_BASE_TYPES.get(name, "integer")
+        # A newer write to the same property replaces one still waiting
+        self._queue = [
+            item for item in self._queue
+            if not any(p["property"]["name"] == name for p in item.get("properties", ()))
+        ]
         self._queue.append({"properties": [{"property": {
             "base_type": base_type,
             "name": name,
@@ -236,6 +286,7 @@ class LanDevice:
         }}]})
         # Units don't acknowledge every write; assume it applied (as AirCon does)
         self._store(name, value)
+        self._mark_pending()
         self._wake.set()
 
     def _next_cmd_id(self) -> int:
@@ -284,6 +335,12 @@ class LanDevice:
             return None
         body = {"seq_no": self._seq, "data": self._queue.pop(0) if self._queue else {}}
         self._seq += 1
+        # The unit is collecting: restart the stall timer for what is left
+        self._pending_since = time.monotonic() if self._queue else None
+        self._fetched = True
+        self._stall_reported = False
+        if self._queue:
+            self._wake.set()
         return self._to_unit.seal(body)
 
     def handle_datapoint(self, body: dict) -> bool:
@@ -324,14 +381,19 @@ class LanDevice:
         last_reg = 0.0
         while True:
             now = time.monotonic()
+            if self._stalled(now):
+                self._handle_stall()
             if self._queue or now - last_reg >= LAN_KEEPALIVE_INTERVAL or not self._registered:
+                self._fetched = False
                 await self._register()
                 last_reg = time.monotonic()
                 self._check_alive_change()
             self._wake.clear()
-            delay = _FAST_POLL if self._queue else (
-                LAN_KEEPALIVE_INTERVAL if self._registered else LAN_KEEPALIVE_INTERVAL / 2
-            )
+            if self._queue:
+                # Drain quickly while the unit collects; back off while it doesn't
+                delay = _FAST_POLL if self._fetched else _RENOTIFY
+            else:
+                delay = LAN_KEEPALIVE_INTERVAL if self._registered else LAN_KEEPALIVE_INTERVAL / 2
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=delay)
                 if self._queue:
@@ -350,7 +412,8 @@ class LanDevice:
             "port": self._manager.port,
             "uri": _LAN_URI,
         }}
-        method = "PUT" if self._registered else "POST"
+        # PUT refreshes a session; POST (re)starts one, until the unit does a key exchange
+        method = "PUT" if self._registered and self._to_unit is not None else "POST"
         try:
             async with self._manager.session.request(
                 method,
@@ -392,6 +455,7 @@ class LanManager:
         self._initial_reads = tuple(initial_reads)
         self._runner: web.AppRunner | None = None
         self.on_update: Callable[[str], None] | None = None
+        self.on_resend: Callable[[str, list[tuple[str, Any]]], None] | None = None
 
     # -- devices ------------------------------------------------------------
 
@@ -421,6 +485,11 @@ class LanManager:
     def notify(self, dsn: str) -> None:
         if self.on_update:
             self.on_update(dsn)
+
+    def resend(self, dsn: str, writes: list[tuple[str, Any]]) -> None:
+        """Hand writes a unit never collected back to the coordinator."""
+        if self.on_resend:
+            self.on_resend(dsn, writes)
 
     # -- server -------------------------------------------------------------
 

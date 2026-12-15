@@ -86,6 +86,76 @@ class TestLanDevice:
         dev.queue_get(["fan_speed", "operation_mode", "error_code"])
         assert len(dev._queue) == 3
 
+    def _live_device(self):
+        mgr = _manager()
+        resent = []
+        mgr.on_resend = lambda dsn, writes: resent.append((dsn, writes))
+        dev = mgr.add_device("DSN1", "10.0.0.5", KEY, KEY_ID)
+        dev.handle_key_exchange({"ver": 1, "proto": 1, "random_1": "a", "time_1": 1, "key_id": KEY_ID})
+        dev._last_ok = lan_mod.time.monotonic()
+        dev._registered = True
+        dev._queue.clear()
+        dev._pending_since = None
+        return dev, resent
+
+    def test_newer_write_replaces_queued_one(self):
+        dev, _ = self._live_device()
+        dev.queue_set("operation_mode", 3)
+        dev.queue_set("operation_mode", 6)
+        assert len(dev._queue) == 1
+        assert dev._queue[0]["properties"][0]["property"]["value"] == 6
+
+    def test_collecting_commands_restarts_stall_timer(self):
+        dev, _ = self._live_device()
+        dev.queue_set("operation_mode", 6)
+        dev.queue_set("fan_speed", 1)
+        now = lan_mod.time.monotonic()
+        dev._pending_since = now - 60
+        dev.handle_commands()
+        assert not dev._stalled(lan_mod.time.monotonic())
+        dev.handle_commands()
+        assert dev._pending_since is None
+
+    def test_stalled_unit_restarts_session_and_resends_through_cloud(self):
+        # Seen on AP-WD1E: local_reg accepted, commands never collected
+        dev, resent = self._live_device()
+        dev.queue_get(["display_temperature"])
+        dev.queue_set("get_prop", 1)
+        dev.queue_set("operation_mode", 6)
+        assert dev.alive
+        now = lan_mod.time.monotonic()
+        assert not dev._stalled(now)
+        dev._pending_since = now - lan_mod.LAN_STALL_TIMEOUT - 1
+        assert dev._stalled(now)
+        dev._handle_stall()
+        assert not dev.alive and dev._queue == [] and dev._pending_since is None
+        assert resent == [("DSN1", [("operation_mode", 6)])]  # get_prop is LAN-only
+
+    @pytest.mark.asyncio
+    async def test_register_posts_until_key_exchange(self):
+        dev, _ = self._live_device()
+        methods = []
+
+        class _Resp:
+            status = 202
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *exc):
+                return False
+
+        def request(method, url, **kw):
+            methods.append(method)
+            return _Resp()
+
+        dev._manager.session = MagicMock(request=request)
+        dev._our_ip = "10.0.0.2"
+        await dev._register()
+        assert methods == ["PUT"]
+        dev._reset_session()
+        await dev._register()
+        await dev._register()
+        assert methods == ["PUT", "POST", "POST"]
+
     def test_timestamp_moves_only_when_value_changes(self):
         dev = _manager().add_device("DSN1", "10.0.0.5", KEY, KEY_ID)
         dev._store("display_temperature", 7100)

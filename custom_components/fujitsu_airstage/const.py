@@ -23,6 +23,7 @@ DATA_CACHE = "cache"
 LAN_KEEPALIVE_INTERVAL = 10      # s between local_reg refreshes
 LAN_ALIVE_WINDOW = 25            # s since the last accepted local_reg to call a unit "local"
 LAN_REQUEST_TIMEOUT = 5          # s for each HTTP request to a unit
+LAN_STALL_TIMEOUT = 10           # s a unit may leave notified commands uncollected
 
 # Properties read locally on every refresh (only those a unit has are answered)
 LAN_REFRESH_PROPERTIES = (

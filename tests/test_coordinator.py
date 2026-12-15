@@ -385,6 +385,20 @@ class TestLocalMode:
         api.set_property_with_retry.assert_awaited_once_with("DSN001", "operation_mode", 3)
 
     @pytest.mark.asyncio
+    async def test_uncollected_local_writes_are_resent_through_cloud(self):
+        coord, api = _local_coordinator({"DSN001": False})
+        api.set_property_with_retry = AsyncMock()
+        coord.async_request_refresh = AsyncMock()
+        tasks = []
+        coord.hass.async_create_task = tasks.append
+        coord._resend_via_cloud("DSN001", [("operation_mode", 6), ("fan_speed", 1)])
+        await tasks[0]
+        assert api.set_property_with_retry.await_args_list == [
+            (("DSN001", "operation_mode", 6),), (("DSN001", "fan_speed", 1),),
+        ]
+        coord.async_request_refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_cloud_down_but_all_local_keeps_working(self):
         coord, api = _local_coordinator({"DSN001": True})
         coord.data = {"DSN001": {"operation_mode": 2, "__online": True}}

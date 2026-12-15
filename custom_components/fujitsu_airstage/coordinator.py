@@ -71,6 +71,7 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.lan = lan
         if lan is not None:
             lan.on_update = self._handle_local_update
+            lan.on_resend = self._resend_via_cloud
         # Keyed by DSN for fast lookup; refreshed on every poll
         self.devices: dict[str, dict] = {
             d["device"]["dsn"]: d["device"] for d in devices
@@ -195,6 +196,22 @@ class FglAirCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self.hass.async_create_task(self.async_request_refresh())
             return
         self.async_set_updated_data({**self.data, dsn: props})
+
+    @callback
+    def _resend_via_cloud(self, dsn: str, writes: list[tuple[str, Any]]) -> None:
+        """Send writes a unit never collected locally through the cloud instead."""
+
+        async def _send() -> None:
+            for name, value in writes:
+                try:
+                    await self.api.set_property_with_retry(dsn, name, value)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "Could not send %s=%s to %s through the cloud: %s", name, value, dsn, exc
+                    )
+            await self.async_request_refresh()
+
+        self.hass.async_create_task(_send())
 
     def _local_refresh(self, dsn: str) -> None:
         device = self.lan.devices[dsn]
