@@ -101,6 +101,29 @@ class TestLanUnit:
         assert "economy_mode" not in unit.unconfirmed
 
     @pytest.mark.asyncio
+    async def test_picking_a_louvre_position_reads_back_the_swing(self):
+        # The unit stops the swing itself and doesn't report it; without the
+        # read-back the select kept showing "swing" in local mode
+        mgr = _manager()
+        unit = await _unit(mgr)
+        lan = _session_up(unit)
+        unit._on_datapoint(Datapoint("af_vertical_swing", 1))
+        unit.queue_set("af_vertical_direction", 3)
+        lan.request_properties.assert_called_with(("af_vertical_direction", "af_vertical_swing"))
+
+    @pytest.mark.asyncio
+    async def test_mode_change_reads_back_only_related_properties_the_unit_has(self):
+        mgr = _manager()
+        unit = await _unit(mgr)
+        lan = _session_up(unit)
+        for name in ("fan_speed", "adjust_temperature", "af_vertical_swing"):
+            unit._on_datapoint(Datapoint(name, 1))
+        unit.queue_set("operation_mode", 3)
+        lan.request_properties.assert_called_with(
+            ("operation_mode", "fan_speed", "adjust_temperature", "af_vertical_swing")
+        )
+
+    @pytest.mark.asyncio
     async def test_default_base_types(self):
         mgr = _manager()
         unit = await _unit(mgr)

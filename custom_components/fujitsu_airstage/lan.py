@@ -43,6 +43,7 @@ from .const import (
     LAN_DEFAULT_BASE_TYPES,
     LAN_POLL_INTERVAL,
     LAN_POLLED_PROPERTIES,
+    LAN_READ_BACK,
     LAN_RESTART_SETTLE,
 )
 
@@ -159,14 +160,17 @@ class LanUnit:
         self.lan.request_properties(names)
 
     def queue_set(self, name: str, value: Any) -> None:
-        """Write a property, then read it back.
+        """Write a property, then read it back with what it affects.
 
         Units don't acknowledge every write, nor always echo it, so the read-back
-        is what confirms the unit processed it.
+        is what confirms the unit processed it. Nor do they report what a write
+        changed elsewhere, such as the swing stopping when a position is picked.
         """
         base_type = self.base_types.get(name) or LAN_DEFAULT_BASE_TYPES.get(name, "integer")
         self.lan.set_property(name, value, base_type)
-        self.lan.request_properties((name,))
+        # Only properties the unit has: it answers others with a malformed reply
+        related = [n for n in LAN_READ_BACK.get(name, ()) if n in self.properties]
+        self.lan.request_properties((name, *related))
         self.unconfirmed[name] = (value, time.monotonic())
         # Assume it applied until the unit says otherwise
         self._store(name, value)

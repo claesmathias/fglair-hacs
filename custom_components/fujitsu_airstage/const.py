@@ -67,6 +67,23 @@ LAN_STATIC_PROPERTIES = (
     "af_vertical_num_dir",
     "af_horizontal_num_dir",
 )
+_LOUVRES = (
+    "af_vertical_swing",
+    "af_vertical_direction",
+    "af_horizontal_swing",
+    "af_horizontal_direction",
+)
+# Also read back after a local write: what the unit changes by itself as a
+# result, and does not report (picking a louvre position stops the swing; a
+# mode change restores that mode's fan speed, setpoint and louvres).
+LAN_READ_BACK = {
+    "af_vertical_direction": ("af_vertical_swing",),
+    "af_vertical_swing": ("af_vertical_direction",),
+    "af_horizontal_direction": ("af_horizontal_swing",),
+    "af_horizontal_swing": ("af_horizontal_direction",),
+    "operation_mode": ("powerful_mode", "fan_speed", "adjust_temperature", *_LOUVRES),
+    "powerful_mode": ("fan_speed", "adjust_temperature", *_LOUVRES),
+}
 # Data types for local writes when the cloud has not told us (Ayla base_type)
 LAN_DEFAULT_BASE_TYPES = {
     "af_vertical_swing": "boolean",
