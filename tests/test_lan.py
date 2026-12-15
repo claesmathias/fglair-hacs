@@ -86,6 +86,15 @@ class TestLanDevice:
         dev.queue_get(["fan_speed", "operation_mode", "error_code"])
         assert len(dev._queue) == 3
 
+    def test_timestamp_moves_only_when_value_changes(self):
+        dev = _manager().add_device("DSN1", "10.0.0.5", KEY, KEY_ID)
+        dev._store("display_temperature", 7100)
+        first = dev.received_at["display_temperature"] = "2026-01-01T00:00:00+00:00"
+        dev._store("display_temperature", 7100)  # periodic re-read, same value
+        assert dev.received_at["display_temperature"] == first
+        dev._store("display_temperature", 7150)
+        assert dev.received_at["display_temperature"] != first
+
     def test_datapoint_stored_and_malformed_ignored(self):
         dev = _manager().add_device("DSN2", "10.0.0.6", KEY, KEY_ID)
         reply = dev.handle_key_exchange({"ver": 1, "proto": 1, "random_1": "a", "time_1": 1, "key_id": KEY_ID})

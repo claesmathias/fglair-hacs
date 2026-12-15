@@ -243,8 +243,12 @@ class LanDevice:
         return self._cmd_id
 
     def _store(self, name: str, value: Any) -> None:
+        # Timestamp moves only when the value changes, like the cloud's updated_at.
+        # The periodic re-reads would otherwise change the "last updated"
+        # attributes, and so write a new recorder state, every ~30 s.
+        if name not in self.received_at or self.properties.get(name) != value:
+            self.received_at[name] = datetime.now(timezone.utc).isoformat()
         self.properties[name] = value
-        self.received_at[name] = datetime.now(timezone.utc).isoformat()
 
     # -- HTTP handlers (called by the manager) --------------------------------
 
