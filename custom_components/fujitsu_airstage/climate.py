@@ -72,6 +72,11 @@ _FGLB_SWING_OFF = 0
 # Horizontal swing needs HA 2024.12+; on older versions it's in the direction select
 _SWING_HORIZONTAL = getattr(ClimateEntityFeature, "SWING_HORIZONTAL_MODE", None)
 
+# HA 2026.12 renamed the temperature properties to native_*; the old names stop
+# working in 2027.11. Older HA versions only know the old names.
+_NATIVE_TEMPS = hasattr(ClimateEntity, "native_current_temperature")
+_UNIT_ATTR = "_attr_native_temperature_unit" if _NATIVE_TEMPS else "_attr_temperature_unit"
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -127,7 +132,7 @@ class FglAirClimate(FglAirEntity, ClimateEntity):
         if self._is_fgl:
             # FGL units always report °C×10, whatever unit the app displays;
             # HA converts to the user's preferred unit.
-            self._attr_temperature_unit = UnitOfTemperature.CELSIUS
+            setattr(self, _UNIT_ATTR, UnitOfTemperature.CELSIUS)
             self._attr_max_temp = FGL_MAX_TEMP
             self._attr_target_temperature_step = (
                 FGLB_TEMP_STEP if self._dtype == "fglb" else FGL_TEMP_STEP
@@ -136,8 +141,10 @@ class FglAirClimate(FglAirEntity, ClimateEntity):
             self._attr_swing_horizontal_modes = ["on", "off"]
         else:
             # Generic AC device (Hisense non-FGL)
-            self._attr_temperature_unit = (
-                UnitOfTemperature.CELSIUS if celsius else UnitOfTemperature.FAHRENHEIT
+            setattr(
+                self,
+                _UNIT_ATTR,
+                UnitOfTemperature.CELSIUS if celsius else UnitOfTemperature.FAHRENHEIT,
             )
             self._attr_hvac_modes = list(_FGL_ALL_HVAC_MODES)
             self._attr_fan_modes = ["auto", "lower", "low", "medium", "high", "higher"]
@@ -312,16 +319,20 @@ class FglAirClimate(FglAirEntity, ClimateEntity):
         return self._ac_hvac_mode()
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         if self._is_fgl:
             return self._fgl_current_temp()
         return self._ac_current_temp()
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         if self._is_fgl:
             return self._fgl_target_temp()
         return self._ac_target_temp()
+
+    if not _NATIVE_TEMPS:  # HA before 2026.12
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
 
     @property
     def fan_mode(self) -> str | None:

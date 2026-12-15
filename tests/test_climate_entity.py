@@ -78,6 +78,13 @@ class TestFglTargetTemperature:
         assert e.target_temperature is None
 
 
+def test_native_temperature_names():
+    # HA 2026.12+ reads native_*; older versions read the old names
+    e = _make_entity({"display_temperature": 7100, "adjust_temperature": 225, "__online": True})
+    assert e.native_current_temperature == e.current_temperature == 21.0
+    assert e.native_target_temperature == e.target_temperature == 22.5
+
+
 class TestAvailability:
     def test_online(self):
         e = _make_entity({"__online": True})

@@ -33,6 +33,7 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
+from aiohttp.http_exceptions import HttpProcessingError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .const import (
@@ -43,6 +44,21 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _ServerLogger(logging.LoggerAdapter):
+    """Logger for the LAN server that keeps malformed requests out of the error log.
+
+    Some units (seen on AP-WF2E) write the tail of their cloud echo request
+    (``<datapoint>…</datapoint>…/datapoints.xml?echo=true``) after a valid
+    datapoint post on the same connection. The valid post is handled; aiohttp
+    rejects the leftover bytes and would log a traceback at ERROR each time.
+    """
+
+    def log(self, level: int, msg: object, *args: Any, **kwargs: Any) -> None:
+        if isinstance(kwargs.get("exc_info"), HttpProcessingError):
+            level = logging.DEBUG
+        super().log(level, msg, *args, **kwargs)
 
 _BLOCK = 16
 _LAN_URI = "/local_lan"
@@ -415,7 +431,7 @@ class LanManager:
             web.post(f"{_LAN_URI}/node/property/datapoint.json", self._datapoint),
             web.post(f"{_LAN_URI}/node/property/datapoint/ack.json", self._datapoint),
         ])
-        runner = web.AppRunner(app, access_log=None)
+        runner = web.AppRunner(app, access_log=None, logger=_ServerLogger(_LOGGER))
         await runner.setup()
         try:
             await web.TCPSite(runner, port=self.port).start()

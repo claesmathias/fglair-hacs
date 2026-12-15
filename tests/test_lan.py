@@ -193,3 +193,29 @@ async def test_end_to_end_with_fake_unit(unused_tcp_port_factory):
             unit_task.cancel()
             await mgr.async_stop()
             await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_trailing_garbage_after_request_is_not_an_error(unused_tcp_port_factory, caplog):
+    # AP-WF2E writes the tail of its cloud echo after a valid datapoint post
+    port = unused_tcp_port_factory()
+    mgr = _manager(port)
+    await mgr.async_start()
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        body = b"{}"
+        writer.write(
+            b"POST /local_lan/property/datapoint.json HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+        )
+        await writer.drain()
+        await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)  # first response is out
+        with caplog.at_level("DEBUG"):
+            writer.write(b"<datapoint><value>6</value></datapoint>on_mode/datapoints.xml?echo=true HTTP/1.1\r\n\r\n")
+            await writer.drain()
+            await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+    finally:
+        await mgr.async_stop()
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+    assert any("Error handling request" in r.getMessage() for r in caplog.records)
