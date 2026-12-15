@@ -75,10 +75,22 @@ class TestLanDevice:
         dev = _manager().add_device("DSN1", "10.0.0.5", KEY, KEY_ID)
         kx = {"ver": 1, "proto": 1, "random_1": "a", "time_1": 1, "key_id": KEY_ID}
         dev.handle_key_exchange(kx)
-        dev._last_ok = lan_mod.time.monotonic()  # registration accepted: session alive
+        dev._last_ok = lan_mod.time.monotonic()  # registration accepted
+        dev._verified = True  # and the unit answered a read
         dev._queue.clear()
         dev.handle_key_exchange({**kx, "random_1": "b"})
         assert dev._queue == []
+
+    def test_seq_no_keeps_counting_across_key_exchanges(self):
+        # Units drop commands with a seq_no they have seen; AP-WD1E re-keys per command
+        dev = _manager().add_device("DSN1", "10.0.0.5", KEY, KEY_ID)
+        kx = {"ver": 1, "proto": 1, "random_1": "a", "time_1": 1, "key_id": KEY_ID}
+        seqs = []
+        for r in "abc":
+            reply = dev.handle_key_exchange({**kx, "random_1": r})
+            rx, _ = session_channels(KEY, r, 1, reply["random_2"], reply["time_2"])
+            seqs.append(json.loads(rx.open(dev.handle_commands()))["seq_no"])
+        assert seqs == [0, 1, 2]
 
     def test_queue_get_skips_reads_already_queued(self):
         dev = _manager().add_device("DSN1", "10.0.0.5", KEY, KEY_ID)
@@ -94,30 +106,55 @@ class TestLanDevice:
         dev.handle_key_exchange({"ver": 1, "proto": 1, "random_1": "a", "time_1": 1, "key_id": KEY_ID})
         dev._last_ok = lan_mod.time.monotonic()
         dev._registered = True
+        dev._verified = True
         dev._queue.clear()
         dev._pending_since = None
         return dev, resent
 
-    def test_newer_write_replaces_queued_one(self):
+    @staticmethod
+    def _sets(dev):
+        return [p["property"] for item in dev._queue for p in item.get("properties", ())]
+
+    @staticmethod
+    def _reads(dev):
+        return [c["cmd"]["resource"] for item in dev._queue for c in item.get("cmds", ())]
+
+    def test_session_is_local_only_after_the_unit_answers(self):
+        dev = _manager().add_device("DSN1", "10.0.0.5", KEY, KEY_ID)
+        reply = dev.handle_key_exchange({"ver": 1, "proto": 1, "random_1": "a", "time_1": 1, "key_id": KEY_ID})
+        dev._last_ok = lan_mod.time.monotonic()
+        assert not dev.alive  # key exchange alone proves nothing
+        _, unit_sends = session_channels(KEY, "a", 1, reply["random_2"], reply["time_2"])
+        # A change the unit reports by itself doesn't count either ...
+        dev.handle_datapoint(unit_sends.seal({"seq_no": 1, "data": {"name": "fan_speed", "value": 3}}))
+        assert not dev.alive
+        # ... an answer to one of our reads does
+        dev.handle_datapoint(unit_sends.seal({"seq_no": 2, "data": {"name": "fan_speed", "value": 3}}), answer=True)
+        assert dev.alive
+
+    def test_write_is_read_back_and_newer_write_replaces_queued_one(self):
         dev, _ = self._live_device()
         dev.queue_set("operation_mode", 3)
+        assert self._reads(dev) == ["property.json?name=operation_mode"]  # read-back after the write
         dev.queue_set("operation_mode", 6)
-        assert len(dev._queue) == 1
-        assert dev._queue[0]["properties"][0]["property"]["value"] == 6
+        assert [p["value"] for p in self._sets(dev)] == [6]
+        assert self._reads(dev)[-1] == "property.json?name=operation_mode"
+        dev.queue_set("get_prop", 1)  # refresh trigger: no read-back
+        assert len(self._reads(dev)) == 2
 
-    def test_collecting_commands_restarts_stall_timer(self):
+    def test_collecting_restarts_uncollected_timer_answer_clears_unanswered(self):
         dev, _ = self._live_device()
-        dev.queue_set("operation_mode", 6)
-        dev.queue_set("fan_speed", 1)
+        dev.queue_set("operation_mode", 6)  # write + read-back
         now = lan_mod.time.monotonic()
         dev._pending_since = now - 60
-        dev.handle_commands()
-        assert not dev._stalled(lan_mod.time.monotonic())
-        dev.handle_commands()
-        assert dev._pending_since is None
+        dev.handle_commands()  # the write
+        assert not dev._stalled(lan_mod.time.monotonic()) and dev._awaiting_since is None
+        dev.handle_commands()  # the read-back: must be answered
+        assert dev._pending_since is None and dev._awaiting_since is not None
+        dev._command_answered()
+        assert dev._awaiting_since is None and dev._unconfirmed == {}
 
-    def test_stalled_unit_restarts_session_and_resends_through_cloud(self):
-        # Seen on AP-WD1E: local_reg accepted, commands never collected
+    def test_uncollected_commands_stall_and_resend_through_cloud(self):
         dev, resent = self._live_device()
         dev.queue_get(["display_temperature"])
         dev.queue_set("get_prop", 1)
@@ -130,6 +167,28 @@ class TestLanDevice:
         dev._handle_stall()
         assert not dev.alive and dev._queue == [] and dev._pending_since is None
         assert resent == [("DSN1", [("operation_mode", 6)])]  # get_prop is LAN-only
+
+    def test_collected_but_unanswered_commands_stall(self):
+        # Seen on AP-WD1E: every command collected, none answered or applied
+        dev, resent = self._live_device()
+        dev.queue_set("operation_mode", 6)
+        dev.handle_commands()  # write collected
+        dev.handle_commands()  # read-back collected, never answered
+        now = lan_mod.time.monotonic()
+        dev._awaiting_since = now - lan_mod.LAN_STALL_TIMEOUT - 1
+        assert dev._stalled(now)
+        dev._handle_stall()
+        assert not dev.alive
+        assert resent == [("DSN1", [("operation_mode", 6)])]  # collected, but not confirmed
+
+    def test_old_writes_are_not_resent(self):
+        # Don't override what was done in the app in the meantime
+        dev, resent = self._live_device()
+        dev.queue_set("operation_mode", 6)
+        dev.queue_set("fan_speed", 1)
+        dev._write_times["operation_mode"] -= lan_mod.LAN_RESEND_MAX_AGE + 1
+        dev._handle_stall()
+        assert resent == [("DSN1", [("fan_speed", 1)])]
 
     @pytest.mark.asyncio
     async def test_register_posts_until_key_exchange(self):
@@ -186,7 +245,7 @@ class TestLanDevice:
     def test_queue_set_uses_base_type_and_is_optimistic(self):
         dev = _manager().add_device("DSN1", "10.0.0.5", KEY, KEY_ID, {"operation_mode": "integer"})
         dev.queue_set("af_vertical_swing", 1)
-        prop = dev._queue[-1]["properties"][0]["property"]
+        prop = dev._queue[0]["properties"][0]["property"]
         assert prop["base_type"] == "boolean" and prop["value"] == 1
         assert dev.properties["af_vertical_swing"] == 1
 
@@ -194,11 +253,16 @@ class TestLanDevice:
 class FakeUnit:
     """A unit on the LAN: accepts local_reg, then talks to our server like a real one."""
 
-    def __init__(self, props: dict):
+    def __init__(self, props: dict, rekey_per_command: bool = False):
         self.props = dict(props)
         self.writes: list[tuple[str, object]] = []
         self.reg: dict | None = None
         self.notify = asyncio.Event()
+        # Like AP-WD1E: a new key exchange for every command, and commands with
+        # a seq_no it has seen before are dropped
+        self.rekey_per_command = rekey_per_command
+        self.last_seq = -1
+        self.dropped = 0
 
     async def local_reg(self, request):
         self.reg = (await request.json())["local_reg"]
@@ -210,17 +274,32 @@ class FakeUnit:
         while self.reg is None:
             await asyncio.sleep(0.01)
         base = f'http://127.0.0.1:{self.reg["port"]}{self.reg["uri"]}'
-        async with session.post(f"{base}/key_exchange.json", json={"key_exchange": {
-                "ver": 1, "proto": 1, "random_1": "unitrandom1", "time_1": 777, "key_id": KEY_ID}}) as r:
-            k = await r.json()
-        # Unit side: decrypt what we send with "to_unit", encrypt with "from_unit"
-        rx, tx = session_channels(KEY, "unitrandom1", 777, k["random_2"], k["time_2"])
+
+        async def key_exchange(n):
+            random_1 = f"unitrandom{n}"
+            async with session.post(f"{base}/key_exchange.json", json={"key_exchange": {
+                    "ver": 1, "proto": 1, "random_1": random_1, "time_1": 777, "key_id": KEY_ID}}) as r:
+                k = await r.json()
+            # Unit side: decrypt what we send with "to_unit", encrypt with "from_unit"
+            return session_channels(KEY, random_1, 777, k["random_2"], k["time_2"])
+
+        rx, tx = await key_exchange(0)
         seq = 0
+        n = 0
         while True:
             await self.notify.wait()
             self.notify.clear()
+            if self.rekey_per_command:
+                n += 1
+                rx, tx = await key_exchange(n)
             async with session.get(f"{base}/commands.json") as r:
-                cmd = json.loads(rx.open(await r.json()))["data"]
+                msg = json.loads(rx.open(await r.json()))
+            if self.rekey_per_command:
+                if msg["seq_no"] <= self.last_seq:
+                    self.dropped += 1
+                    continue
+                self.last_seq = msg["seq_no"]
+            cmd = msg["data"]
             for c in cmd.get("cmds", []):
                 name = c["cmd"]["resource"].split("name=")[1]
                 if name in self.props:
@@ -298,3 +377,39 @@ async def test_trailing_garbage_after_request_is_not_an_error(unused_tcp_port_fa
         await mgr.async_stop()
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
     assert any("Error handling request" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_end_to_end_unit_that_rekeys_per_command(unused_tcp_port_factory):
+    unit_port, our_port = unused_tcp_port_factory(), unused_tcp_port_factory()
+    unit = FakeUnit({"operation_mode": 0, "display_temperature": 7100}, rekey_per_command=True)
+    app = web.Application()
+    app.add_routes([web.post("/local_reg.json", unit.local_reg), web.put("/local_reg.json", unit.local_reg)])
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", unit_port).start()
+
+    async with aiohttp.ClientSession() as session:
+        mgr = _manager(our_port)
+        mgr.session = session
+        dev = mgr.add_device("DSN1", f"127.0.0.1:{unit_port}", KEY, KEY_ID)
+        mgr._by_ip["127.0.0.1"] = dev
+        await mgr.async_start()
+        unit_task = asyncio.ensure_future(unit.run(session))
+        try:
+            for _ in range(100):
+                if dev.alive:
+                    break
+                await asyncio.sleep(0.05)
+            assert dev.alive
+            dev.queue_set("operation_mode", 6)
+            for _ in range(100):
+                if unit.writes:
+                    break
+                await asyncio.sleep(0.05)
+            assert unit.writes == [("operation_mode", 6)]
+            assert unit.dropped == 0
+        finally:
+            unit_task.cancel()
+            await mgr.async_stop()
+            await runner.cleanup()

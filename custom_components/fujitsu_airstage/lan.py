@@ -41,6 +41,7 @@ from .const import (
     LAN_DEFAULT_BASE_TYPES,
     LAN_KEEPALIVE_INTERVAL,
     LAN_REQUEST_TIMEOUT,
+    LAN_RESEND_MAX_AGE,
     LAN_STALL_TIMEOUT,
 )
 
@@ -161,6 +162,8 @@ class LanDevice:
 
         self._to_unit: LanChannel | None = None
         self._from_unit: LanChannel | None = None
+        # Never reset on a key exchange: units drop commands with a seq_no they
+        # have already seen (the Ayla SDK keeps one counter for the app's lifetime)
         self._seq = 0
         self._cmd_id = 0
         self._queue: list[dict] = []
@@ -171,6 +174,10 @@ class LanDevice:
         self._task: asyncio.Task | None = None
         self._our_ip: str | None = None
         self._pending_since: float | None = None  # commands waiting, uncollected since
+        self._awaiting_since: float | None = None  # a read was collected, unanswered since
+        self._verified = False  # the unit answered a read in this session
+        self._write_times: dict[str, float] = {}  # property -> when it was queued
+        self._unconfirmed: dict[str, tuple[Any, float]] = {}  # collected, not yet followed by an answer
         self._fetched = False  # unit collected a command since our last notify
         self._stall_reported = False
 
@@ -178,9 +185,10 @@ class LanDevice:
 
     @property
     def alive(self) -> bool:
-        """A session is up and the unit accepted our last registration recently."""
+        """A session is up, the unit answered a read in it, and accepted our last registration recently."""
         return (
             self._to_unit is not None
+            and self._verified
             and self._last_ok is not None
             and time.monotonic() - self._last_ok < LAN_ALIVE_WINDOW
         )
@@ -200,33 +208,48 @@ class LanDevice:
     def _reset_session(self) -> None:
         self._to_unit = self._from_unit = None
         self._registered = False
+        self._verified = False
+        self._awaiting_since = None
         self._wake.set()
 
     def _stalled(self, now: float) -> bool:
-        return self._pending_since is not None and now - self._pending_since > LAN_STALL_TIMEOUT
+        """Commands sat uncollected, or a collected read went unanswered, for too long."""
+        return any(
+            since is not None and now - since > LAN_STALL_TIMEOUT
+            for since in (self._pending_since, self._awaiting_since)
+        )
 
-    def _take_pending_writes(self) -> list[tuple[str, Any]]:
-        """Empty the queue; return the property writes that were still in it."""
-        writes = [
-            (p["property"]["name"], p["property"]["value"])
-            for item in self._queue for p in item.get("properties", ())
-            if p["property"]["name"] not in _LAN_ONLY_WRITES
-        ]
+    def _take_pending_writes(self, now: float) -> list[tuple[str, Any]]:
+        """Empty the queue; return recent writes the unit may not have applied.
+
+        That is writes still queued, and writes it collected without answering
+        anything since. Older ones are left out: the unit may have been changed
+        another way (app, remote) in the meantime.
+        """
+        writes = dict(self._unconfirmed)
+        for item in self._queue:
+            for p in item.get("properties", ()):
+                name = p["property"]["name"]
+                writes[name] = (p["property"]["value"], self._write_times.get(name, now))
         self._queue.clear()
+        self._unconfirmed.clear()
         self._pending_since = None
-        return writes
+        return [
+            (name, value) for name, (value, queued) in writes.items()
+            if name not in _LAN_ONLY_WRITES and now - queued <= LAN_RESEND_MAX_AGE
+        ]
 
     def _handle_stall(self) -> None:
-        """The unit accepts notifies but doesn't collect commands: start over.
+        """The unit doesn't collect or doesn't answer commands: start over.
 
-        Seen on AP-WD1E: local_reg kept returning 202 while the unit never
-        fetched commands.json again. A fresh POST makes it redo the key exchange;
-        meanwhile the session is down, so the coordinator uses the cloud.
+        Seen on AP-WD1E: local_reg kept returning 202 while the unit ignored
+        every command. A fresh POST makes it redo the key exchange; meanwhile
+        the session is down, so the coordinator uses the cloud.
         """
-        writes = self._take_pending_writes()
+        writes = self._take_pending_writes(time.monotonic())
         log = _LOGGER.debug if self._stall_reported else _LOGGER.warning
         log(
-            "%s stopped collecting local commands; restarting the local session%s",
+            "%s is not responding to local commands; restarting the local session%s",
             self.dsn, " and sending the pending changes through the cloud" if writes else "",
         )
         self._stall_reported = True
@@ -254,19 +277,22 @@ class LanDevice:
         if self._pending_since is None:
             self._pending_since = time.monotonic()
 
+    def _append_get(self, name: str) -> None:
+        self._queue.append({"cmds": [{"cmd": {
+            "method": "GET",
+            "resource": f"property.json?name={name}",
+            "uri": f"{_LAN_URI}/property/datapoint.json",
+            "data": "",
+            "cmd_id": self._next_cmd_id(),
+        }}]})
+
     def queue_get(self, names: Iterable[str]) -> None:
         pending = self._queued_reads()
         for name in names:
             if name in pending:
                 continue  # already on its way; don't let the queue grow
             pending.add(name)
-            self._queue.append({"cmds": [{"cmd": {
-                "method": "GET",
-                "resource": f"property.json?name={name}",
-                "uri": f"{_LAN_URI}/property/datapoint.json",
-                "data": "",
-                "cmd_id": self._next_cmd_id(),
-            }}]})
+            self._append_get(name)
         if self._queue:
             self._mark_pending()
         self._wake.set()
@@ -284,7 +310,12 @@ class LanDevice:
             "value": value,
             "id": _random_id(),
         }}]})
-        # Units don't acknowledge every write; assume it applied (as AirCon does)
+        self._write_times[name] = time.monotonic()
+        if name not in _LAN_ONLY_WRITES:
+            # Units don't acknowledge every write: read it back, so an answer
+            # shows the unit processed it (and gives the real value)
+            self._append_get(name)
+        # Assume it applied until the unit says otherwise (as AirCon does)
         self._store(name, value)
         self._mark_pending()
         self._wake.set()
@@ -323,7 +354,6 @@ class LanDevice:
         self._to_unit, self._from_unit = session_channels(
             self.lanip_key, key["random_1"], key["time_1"], random_2, time_2
         )
-        self._seq = 0
         _LOGGER.debug("Key exchange with %s complete", self.dsn)
         if new_session:
             # Read everything we care about when the session (re)starts
@@ -333,21 +363,33 @@ class LanDevice:
     def handle_commands(self) -> dict | None:
         if self._to_unit is None:
             return None
-        body = {"seq_no": self._seq, "data": self._queue.pop(0) if self._queue else {}}
+        item = self._queue.pop(0) if self._queue else {}
+        body = {"seq_no": self._seq, "data": item}
         self._seq += 1
+        now = time.monotonic()
+        for p in item.get("properties", ()):
+            name = p["property"]["name"]
+            self._unconfirmed[name] = (p["property"]["value"], self._write_times.get(name, now))
+        if item.get("cmds") and self._awaiting_since is None:
+            self._awaiting_since = now  # a read: the unit must answer it
         # The unit is collecting: restart the stall timer for what is left
-        self._pending_since = time.monotonic() if self._queue else None
+        self._pending_since = now if self._queue else None
         self._fetched = True
-        self._stall_reported = False
         if self._queue:
             self._wake.set()
         return self._to_unit.seal(body)
 
-    def handle_datapoint(self, body: dict) -> bool:
-        """Store a reported property; returns True if something changed."""
+    def handle_datapoint(self, body: dict, answer: bool = False) -> bool:
+        """Store a reported property; returns True if something changed.
+
+        answer: the post answers one of our reads (it carries a cmd_id), as
+        opposed to a change the unit reports by itself.
+        """
         if self._from_unit is None:
             return False
         text = self._from_unit.open(body)  # ValueError on a bad signature
+        if answer:
+            self._command_answered()
         try:
             msg = json.loads(text)
         except ValueError:
@@ -361,6 +403,15 @@ class LanDevice:
         changed = self.properties.get(name) != data["value"]
         self._store(name, data["value"])
         return changed
+
+    def _command_answered(self) -> None:
+        """The unit processes our commands (in order): the session works."""
+        self._awaiting_since = None
+        self._unconfirmed.clear()
+        self._stall_reported = False
+        if not self._verified:
+            self._verified = True
+            self._check_alive_change()
 
     # -- keep-alive loop ----------------------------------------------------
 
@@ -549,7 +600,9 @@ class LanManager:
     async def _datapoint(self, request: web.Request) -> web.Response:
         device = self._device_for(request)
         try:
-            changed = device.handle_datapoint(await request.json())
+            changed = device.handle_datapoint(
+                await request.json(), answer="cmd_id" in request.query
+            )
         except (ValueError, KeyError) as exc:
             _LOGGER.debug("Rejected datapoint from %s: %s", device.dsn, exc)
             return web.Response(status=400)
