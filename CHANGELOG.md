@@ -5,6 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.6.1] — 2026-12-15
+
+Cloud only, as 1.6.0. Adds the controls and sensors from the FGLair app.
+
+### Added
+- **Horizontal swing** on the climate entity (units that support it, HA 2024.12+)
+- Selects: **Vertical airflow** / **Horizontal airflow** — swing or a fixed louvre position, as the app's direction sliders
+- Switches: **Economy**, **Powerful**, **Outdoor unit low noise**, **Energy-saving fan**, **Coil dry**, created only when the unit supports them (the app's `device_capabilities` check). They refuse a change the app also blocks: economy and powerful not in Minimum Heat or coil dry, powerful only while the unit runs, energy-saving fan not in Minimum Heat
+- Sensors: **Room temperature**, **Error code** (as shown on the unit's display), **Outdoor temperature** (only when the cloud reports a real value)
+- Binary sensors: **Error**, **Filter cleaning**
+- Device page shows the room name from the FGLair app and the serial number
+
+### Fixed
+- Climate entity uses the `native_*` temperature properties on HA 2026.12+, removing the deprecation warnings (the old names stop working in HA 2027.11)
+
+---
+
 ## [1.6.0] — 2026-11-22
 
 ### Added
