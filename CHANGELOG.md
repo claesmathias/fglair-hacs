@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.7.1] — 2026-12-15
+
+### Fixed
+- Local mode: no more `Error handling request from <unit IP>` errors in the log when a unit changes state. Some units (seen on AP-WF2E) send leftover bytes after a valid update; the update was always applied, the leftovers are now logged at debug level
+- Climate entity uses the `native_*` temperature properties on HA 2026.12+, removing the deprecation warnings (the old names stop working in HA 2027.11). Older HA versions keep using the old names
+
+---
+
 ## [1.7.0] — 2026-12-15
 
 ### Added
