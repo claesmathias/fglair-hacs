@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.7.2] — 2026-12-15
+
+### Fixed
+- Local mode: the `temperature_last_updated` / `last_reported` attributes changed on every periodic re-read (~30 s), so the recorder stored a new state for the climate entity and sensors each time. They now only change when the unit reports a different value, as with the cloud
+
+---
+
 ## [1.7.1] — 2026-12-15
 
 ### Fixed
